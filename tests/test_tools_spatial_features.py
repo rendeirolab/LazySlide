@@ -1,8 +1,95 @@
+from types import SimpleNamespace
+
+import anndata as ad
 import numpy as np
 import pytest
+from scipy.sparse import csr_matrix
 
 import lazyslide as zs
 from lazyslide.tools import spatial_features
+
+
+def _make_stub_wsi(adj, features, tile_key="tiles", feature_key="feat"):
+    graph_table = ad.AnnData(
+        X=np.zeros((adj.shape[0], 0)),
+        obsp={"spatial_connectivities": adj},
+    )
+    feat_table = ad.AnnData(X=features.copy())
+    full_feature_key = f"{feature_key}_{tile_key}"
+    return SimpleNamespace(
+        tables={
+            f"{tile_key}_graph": graph_table,
+            full_feature_key: feat_table,
+        },
+        _check_feature_key=lambda fk, tk=None: f"{fk}_{tk}" if tk is not None else fk,
+    )
+
+
+def test_smoothing_preserves_constant_features():
+    """Row-normalized smoothing must keep a constant signal unchanged regardless of node degree."""
+    # Chain 0 - 1 - 2 - 3: endpoints have degree 1 (+self=2), interior nodes have degree 2 (+self=3).
+    adj = csr_matrix(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]
+    )
+    features = np.full((4, 3), 2.5)
+    wsi = _make_stub_wsi(adj, features)
+
+    spatial_features(wsi, "feat")
+
+    smoothed = wsi.tables["feat_tiles"].layers["spatial_features"]
+    np.testing.assert_allclose(smoothed, features)
+
+
+def test_smoothing_uses_row_neighbors_on_asymmetric_graph():
+    """Tile i's smoothed feature must average tile i with its row neighbors (A_norm @ X)."""
+    # Asymmetric k-NN connectivity: tiles 0 and 2 connect to tile 1; tile 1 has no outgoing edges.
+    adj = csr_matrix(
+        [
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]
+    )
+    features = np.array([[0.0], [10.0], [20.0]])
+    wsi = _make_stub_wsi(adj, features)
+
+    spatial_features(wsi, "feat")
+
+    smoothed = wsi.tables["feat_tiles"].layers["spatial_features"]
+    expected = np.array([[5.0], [10.0], [15.0]])
+    np.testing.assert_allclose(smoothed, expected)
+
+
+def test_smoothing_dense_adjacency_array():
+    """Dense ndarray connectivity matrices must also be row-normalized before smoothing."""
+    adj = np.array(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]
+    )
+    features = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
+    wsi = _make_stub_wsi(adj, features)
+
+    spatial_features(wsi, "feat")
+
+    smoothed = wsi.tables["feat_tiles"].layers["spatial_features"]
+    expected = np.array(
+        [
+            [2.0, 3.0],  # mean of tiles 0, 1
+            [3.0, 4.0],  # mean of tiles 0, 1, 2
+            [5.0, 6.0],  # mean of tiles 1, 2, 3
+            [6.0, 7.0],  # mean of tiles 2, 3
+        ]
+    )
+    np.testing.assert_allclose(smoothed, expected)
 
 
 class TestSpatialFeatures:
