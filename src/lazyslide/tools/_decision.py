@@ -196,6 +196,85 @@ def tile_decision(
              column.
            - ``uns["decisions"]``: exact prompts, option descriptions,
              ``allow_other``, and model provenance (JSON/HDF5-safe).
+
+    Examples
+    --------
+    Single-question shorthand (no question class imports needed):
+
+    .. code-block:: python
+
+        >>> import lazyslide as zs
+        >>> # Categorical choice
+        >>> zs.tl.tile_decision(
+        ...     wsi,
+        ...     model="pathjev-p",
+        ...     question="Which Gleason pattern predominates in this prostate tissue?",
+        ...     options=["benign", "gp3", "gp4", "gp5"],
+        ...     key_added="gleason",
+        ... )
+        >>> zs.pl.tiles(wsi, color="gleason_label")
+        >>> # Binary yes/no (omit options to auto-infer YesNo)
+        >>> zs.tl.tile_decision(
+        ...     wsi,
+        ...     model="pathjev-p",
+        ...     question="Is tumor necrosis present in this tile?",
+        ...     key_added="necrosis",
+        ... )
+        >>> zs.pl.tiles(wsi, color="necrosis")  # plots P(yes) directly
+
+    Rich option descriptions with an ``"other"`` catch-all:
+
+    .. code-block:: python
+
+        >>> zs.tl.tile_decision(
+        ...     wsi,
+        ...     model="pathjev-p",
+        ...     question="Which Gleason pattern predominates?",
+        ...     options={
+        ...         "benign": "benign (non-cancerous) prostate tissue",
+        ...         "gp3": "Gleason pattern 3 carcinoma",
+        ...         "gp4": "Gleason pattern 4 carcinoma",
+        ...         "gp5": "Gleason pattern 5 carcinoma",
+        ...     },
+        ...     allow_other=True,
+        ...     key_added="gleason",
+        ... )
+
+    Multi-question single-prefill panel (import primitives from ``lazyslide_models``):
+
+    .. code-block:: python
+
+        >>> from lazyslide_models import Choice, Score, YesNo
+        >>> zs.tl.tile_decision(
+        ...     wsi,
+        ...     model="pathjev-p",
+        ...     questions={
+        ...         "tissue": Choice(
+        ...             "What tissue type is shown?",
+        ...             ["tumor", "stroma", "normal"],
+        ...             allow_other=True,
+        ...         ),
+        ...         "necrosis": YesNo("Is necrosis present?"),
+        ...         "til_grade": Score(
+        ...             "Rate lymphocytic infiltration.",
+        ...             {0: "none", 1: "mild", 2: "moderate", 3: "dense"},
+        ...         ),
+        ...     },
+        ...     key_added="pathjev_panel",
+        ... )
+
+    Cascaded / selective inference using ``tile_mask``:
+
+    .. code-block:: python
+
+        >>> zs.tl.tile_decision(
+        ...     wsi,
+        ...     model="pathjev-p",
+        ...     question="Which Gleason pattern predominates?",
+        ...     options=["gp3", "gp4", "gp5"],
+        ...     tile_mask=wsi["tiles"]["tissue_label"] == "tumor",
+        ...     key_added="gleason",
+        ... )
     """
     import torch
     from anndata import AnnData

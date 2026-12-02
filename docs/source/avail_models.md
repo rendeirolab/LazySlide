@@ -41,6 +41,7 @@ segmentation_models = list_models("segmentation")  # for segmentation models onl
 tile_prediction_models = list_models(
     "tile_prediction"
 )  # for tile_prediction models only
+decision_models = list_models("decision")  # for decision models only
 ```
 
 For feature extraction, we also support all timm models with feature extraction head.
