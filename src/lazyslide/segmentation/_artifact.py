@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from wsidata import WSIData
@@ -48,6 +49,9 @@ def artifact(
     prefetch_factor: int | None = None,
     compile: bool | None = None,
     compile_kws: dict | None = None,
+    checkpoint: str | Path | None = None,
+    checkpoint_interval: float | None = None,
+    checkpoint_mode: Literal["resume", "overwrite"] = "resume",
 ):
     """
     :term:`Artifact segmentation` for the :term:`whole slide image <WSI>`.
@@ -112,6 +116,17 @@ def artifact(
         that do not support it.
     compile_kws : dict, optional
         Keyword arguments passed to :func:`torch.compile`.
+    checkpoint : str or Path, optional
+        Directory path for saving and resuming run progress. When provided,
+        per-tissue progress and spatial probability blocks are flushed
+        periodically to disk so interrupted runs resume automatically.
+    checkpoint_interval : float, optional
+        Minimum interval in seconds between checkpoint flushes. If None, uses
+        ``settings.checkpoint_interval``. Set to ``0`` to flush every batch.
+    checkpoint_mode : {"resume", "overwrite"}, default: "resume"
+        How to handle an existing checkpoint at ``checkpoint``. ``"resume"``
+        validates compatibility and continues from the last committed tile;
+        ``"overwrite"`` discards previous checkpoint artifacts and starts fresh.
 
     Returns
     -------
@@ -123,6 +138,7 @@ def artifact(
     from lazyslide_models import MODEL_REGISTRY
     from lazyslide_models.segmentation import GrandQCArtifact
 
+    raw_model = model
     if model in ("grandqc", "grandqc-artifact"):
         model = MODEL_REGISTRY["grandqc-artifact"](variant=variant)
     elif isinstance(model, str):
@@ -171,6 +187,12 @@ def artifact(
         buffer_px=buffer_px,
         class_names=classes or CLASS_MAPPING,
         pbar=pbar,
+        checkpoint=checkpoint,
+        checkpoint_interval=checkpoint_interval,
+        checkpoint_mode=checkpoint_mode,
+        _checkpoint_task="seg.artifact",
+        _raw_model=raw_model,
+        _checkpoint_extra_fp={"variant": variant if is_grandqc else None},
     )
     arts = runner.run()
     arts = arts[~arts["class"].isin(["Background", "Normal Tissue"])]

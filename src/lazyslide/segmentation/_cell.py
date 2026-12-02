@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
@@ -73,6 +74,9 @@ def cells(
     prefetch_factor: int | None = None,
     compile: bool | None = None,
     compile_kws: dict | None = None,
+    checkpoint: str | Path | None = None,
+    checkpoint_interval: float | None = None,
+    checkpoint_mode: Literal["resume", "overwrite"] = "resume",
     **model_kwargs,
 ):
     """:term:`cell segmentation <Cell segmentation>` for the whole slide image.
@@ -145,6 +149,17 @@ def cells(
         that do not support it.
     compile_kws : dict, optional
         Keyword arguments passed to :func:`torch.compile`.
+    checkpoint : str or Path, optional
+        Directory path for saving and resuming run progress. When provided,
+        postprocessed cell chunks (and optional features) are flushed
+        periodically to disk so interrupted runs resume automatically.
+    checkpoint_interval : float, optional
+        Minimum interval in seconds between checkpoint flushes. If None, uses
+        ``settings.checkpoint_interval``. Set to ``0`` to flush every batch.
+    checkpoint_mode : {"resume", "overwrite"}, default: "resume"
+        How to handle an existing checkpoint at ``checkpoint``. ``"resume"``
+        validates compatibility and continues from the last committed tile;
+        ``"overwrite"`` discards previous checkpoint artifacts and starts fresh.
 
     Returns
     -------
@@ -160,6 +175,7 @@ def cells(
             f"Tiles for {tile_key} not found. Did you forget to run zs.pp.tile_tissues ?"
         )
 
+    raw_model = model
     if not isinstance(model, str):
         model_name = None
     else:
@@ -199,6 +215,14 @@ def cells(
         low_memory=low_memory,
         postprocess_workers=postprocess_workers,
         overlap_ownership=overlap_ownership,
+        checkpoint=checkpoint,
+        checkpoint_interval=checkpoint_interval,
+        checkpoint_mode=checkpoint_mode,
+        _raw_model=raw_model,
+        _checkpoint_extra_fp={
+            "magnification": magnification,
+            "model_kwargs": model_kwargs,
+        },
     )
     result = runner.run()
     if extract_features:
@@ -284,6 +308,9 @@ def cell_types(
     prefetch_factor: int | None = None,
     compile: bool | None = None,
     compile_kws: dict | None = None,
+    checkpoint: str | Path | None = None,
+    checkpoint_interval: float | None = None,
+    checkpoint_mode: Literal["resume", "overwrite"] = "resume",
     **model_kwargs,
 ):
     """:term:`Cell type segmentation` for the :term:`whole slide image`.
@@ -351,6 +378,17 @@ def cell_types(
         that do not support it.
     compile_kws : dict, optional
         Keyword arguments passed to :func:`torch.compile`.
+    checkpoint : str or Path, optional
+        Directory path for saving and resuming run progress. When provided,
+        postprocessed cell chunks (and optional features) are flushed
+        periodically to disk so interrupted runs resume automatically.
+    checkpoint_interval : float, optional
+        Minimum interval in seconds between checkpoint flushes. If None, uses
+        ``settings.checkpoint_interval``. Set to ``0`` to flush every batch.
+    checkpoint_mode : {"resume", "overwrite"}, default: "resume"
+        How to handle an existing checkpoint at ``checkpoint``. ``"resume"``
+        validates compatibility and continues from the last committed tile;
+        ``"overwrite"`` discards previous checkpoint artifacts and starts fresh.
 
     Returns
     -------
@@ -386,5 +424,8 @@ def cell_types(
         postprocess_workers=postprocess_workers,
         overlap_ownership=overlap_ownership,
         key_added=key_added,
+        checkpoint=checkpoint,
+        checkpoint_interval=checkpoint_interval,
+        checkpoint_mode=checkpoint_mode,
         **model_kwargs,
     )
