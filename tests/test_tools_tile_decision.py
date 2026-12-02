@@ -57,6 +57,7 @@ def decision_wsi():
     tiles = gpd.GeoDataFrame(
         {
             "tile_id": np.arange(5, dtype=np.int64),
+            "tissue_id": np.array([0, 0, 0, 1, 1], dtype=np.int64),
             "geometry": [box(i * 32, 0, (i + 1) * 32, 32) for i in range(5)],
         }
     )
@@ -72,15 +73,13 @@ class MockDecisionModel(DecisionModel):
         *,
         emit_logits: bool = False,
         device: str | None = None,
-        extra_opt: str | None = None,
     ):
         self.model = torch.nn.Identity()
         self.emit_logits = emit_logits
         self.init_device = device
-        self.extra_opt = extra_opt
         self.to_devices: list[Any] = []
         self.batch_sizes: list[int] = []
-        self.seen_decide_kws: list[dict[str, Any]] = []
+        self.seen_model_kwargs: list[dict[str, Any]] = []
 
     @property
     def name(self) -> str:
@@ -98,9 +97,8 @@ class MockDecisionModel(DecisionModel):
     def decide(self, inputs, questions, **kwargs):
         named = self.validate_questions(questions)
         self.batch_sizes.append(len(inputs))
-        self.seen_decide_kws.append(dict(kwargs))
+        self.seen_model_kwargs.append(dict(kwargs))
 
-        # Per-tile scalar intensity in [0, 1] from the image batch.
         if isinstance(inputs, torch.Tensor):
             means = inputs.detach().float().mean(dim=(1, 2, 3)).cpu().numpy()
         else:
@@ -111,11 +109,10 @@ class MockDecisionModel(DecisionModel):
             choice_q = self.lower_to_choice(q)
             opts = tuple(choice_q.normalized_options(include_other=True).keys())
             k = len(opts)
-            # Construct deterministic logits/probs that depend on tile intensity.
-            # Higher intensity shifts probability mass toward later options.
             centers = np.linspace(0.0, 0.5, k, dtype=np.float32)
-            logits = -10.0 * (means[:, None] - centers[None, :]) ** 2
-            logits = logits.astype(np.float32)
+            logits = (-10.0 * (means[:, None] - centers[None, :]) ** 2).astype(
+                np.float32
+            )
             shifted = logits - logits.max(axis=-1, keepdims=True)
             exp = np.exp(shifted)
             probs = (exp / exp.sum(axis=-1, keepdims=True)).astype(np.float32)
@@ -144,153 +141,296 @@ class TestPackagingConventions:
         assert "tile_decision" in zs.tl.__all__
 
 
-class TestTileDecisionCore:
-    def test_all_primitives_multibatch_and_storage(self, decision_wsi):
-        model = MockDecisionModel(emit_logits=True)
-        questions = {
-            "tissue_type": Choice(
-                "What tissue type is shown?",
-                {
-                    "tumor": "Invasive tumor",
-                    "stroma": "Fibrous stroma",
-                    "necrosis": "Necrosis",
-                },
-                allow_other=True,
-            ),
-            "has_mitosis": YesNo("Are mitotic figures present?"),
-            "grade": Score(
-                "Nuclear pleomorphism grade",
-                {0: "none", 1: "mild", 2: "moderate", 3: "severe"},
-            ),
-        }
-
+class TestProgressiveAPI:
+    def test_level1_choice_shorthand(self, decision_wsi):
+        model = MockDecisionModel()
         ret = tile_decision(
             decision_wsi,
             model,
-            questions,
+            question="Which Gleason pattern predominates?",
+            options=["benign", "gp3", "gp4", "gp5"],
+            key_added="gleason",
             batch_size=2,
             device="cpu",
             pbar=False,
         )
         assert ret is None
         assert model.batch_sizes == [2, 2, 1]
-        assert model.to_devices == ["cpu"]
 
-        table_key = "mock-decision_tiles"
-        assert table_key in decision_wsi.tables
-        adata = decision_wsi.tables[table_key]
-        assert adata.n_obs == 5
+        # Summary columns on wsi["tiles"]
+        tiles = decision_wsi["tiles"]
+        assert "gleason_label" in tiles.columns
+        assert "gleason_prob" in tiles.columns
+        assert isinstance(tiles["gleason_label"].dtype, pd.CategoricalDtype)
+        assert list(tiles["gleason_label"].cat.categories) == [
+            "benign",
+            "gp3",
+            "gp4",
+            "gp5",
+        ]
+        assert tiles["gleason_label"].iloc[0] == "benign"
+        assert tiles["gleason_label"].iloc[4] == "gp5"
+        assert tiles["gleason_prob"].dtype == np.float32
 
-        # TableModel link columns
+        # Full probability table in wsi.tables["gleason"]
+        assert "gleason" in decision_wsi.tables
+        adata = decision_wsi.tables["gleason"]
+        assert adata.shape == (5, 4)
+        assert list(adata.var_names) == [
+            "gleason:benign",
+            "gleason:gp3",
+            "gleason:gp4",
+            "gleason:gp5",
+        ]
+        assert list(adata.var["question"]) == ["gleason"] * 4
+        assert list(adata.var["option"]) == ["benign", "gp3", "gp4", "gp5"]
+        assert list(adata.var["primitive"]) == ["choice"] * 4
+        np.testing.assert_allclose(adata.X.sum(axis=1), 1.0, atol=1e-5)
         assert list(adata.obs["tile_id"]) == [0, 1, 2, 3, 4]
-        assert list(adata.obs["library_id"].unique()) == ["tiles"]
+        assert list(adata.obs["tissue_id"]) == [0, 0, 0, 1, 1]
 
-        # Choice: Categorical preserving all declared options including "other"
-        assert isinstance(adata.obs["tissue_type"].dtype, pd.CategoricalDtype)
-        assert list(adata.obs["tissue_type"].cat.categories) == [
-            "tumor",
-            "stroma",
-            "necrosis",
+    def test_level1_yes_no_shorthand(self, decision_wsi):
+        model = MockDecisionModel()
+        tile_decision(
+            decision_wsi,
+            model,
+            question="Is tumor necrosis present in this tile?",
+            key_added="necrosis",
+            device="cpu",
+            pbar=False,
+        )
+        # Summary column on wsi["tiles"] is P(yes) directly
+        tiles = decision_wsi["tiles"]
+        assert "necrosis" in tiles.columns
+        assert tiles["necrosis"].dtype == np.float32
+
+        adata = decision_wsi.tables["necrosis"]
+        assert list(adata.var_names) == ["necrosis:yes", "necrosis:no"]
+        assert list(adata.var["primitive"]) == ["yes_no", "yes_no"]
+        np.testing.assert_allclose(
+            tiles["necrosis"].to_numpy(), adata.X[:, 0], atol=1e-6
+        )
+
+    def test_level2_rich_descriptions_and_allow_other(self, decision_wsi):
+        model = MockDecisionModel()
+        tile_decision(
+            decision_wsi,
+            model,
+            question="Which Gleason pattern predominates?",
+            options={
+                "benign": "benign (non-cancerous) prostate tissue",
+                "gp3": "Gleason pattern 3 carcinoma",
+                "gp4": "Gleason pattern 4 carcinoma",
+            },
+            allow_other=True,
+            key_added="gleason",
+            device="cpu",
+            pbar=False,
+        )
+        tiles = decision_wsi["tiles"]
+        assert list(tiles["gleason_label"].cat.categories) == [
+            "benign",
+            "gp3",
+            "gp4",
             "other",
         ]
-        # Tile 0 has intensity 0 -> closest to center 0.0 -> "tumor"
-        assert adata.obs["tissue_type"].iloc[0] == "tumor"
-        # Tile 4 has intensity 128/255 (~0.502) -> closest to center 0.5 -> "other"
-        assert adata.obs["tissue_type"].iloc[4] == "other"
+        adata = decision_wsi.tables["gleason"]
+        assert list(adata.var_names) == [
+            "gleason:benign",
+            "gleason:gp3",
+            "gleason:gp4",
+            "gleason:other",
+        ]
+        q_meta = adata.uns["decisions"]["questions"]["gleason"]
+        assert q_meta["allow_other"] is True
+        assert q_meta["options"]["gp3"] == "Gleason pattern 3 carcinoma"
+        json.dumps(adata.uns)
 
-        # YesNo: boolean column
-        assert adata.obs["has_mitosis"].dtype == np.dtype("bool")
-        assert bool(adata.obs["has_mitosis"].iloc[0]) is True
-        assert bool(adata.obs["has_mitosis"].iloc[4]) is False
+    def test_level3_multi_question_panel_and_logits(self, decision_wsi):
+        model = MockDecisionModel(emit_logits=True)
+        questions = {
+            "tissue": Choice(
+                "What tissue type is shown?",
+                ["tumor", "stroma", "normal"],
+                allow_other=True,
+            ),
+            "necrosis": YesNo("Is necrosis present?"),
+            "til_grade": Score(
+                "Rate lymphocytic infiltration.",
+                {0: "none", 1: "mild", 2: "moderate", 3: "dense"},
+            ),
+        }
 
-        # Score: float32 expected score in [0, 3], monotonically increasing with intensity
-        assert adata.obs["grade"].dtype == np.float32
-        scores = adata.obs["grade"].to_numpy()
+        tile_decision(
+            decision_wsi,
+            model,
+            questions=questions,
+            key_added="pathjev_panel",
+            batch_size=2,
+            device="cpu",
+            pbar=False,
+        )
+        assert model.batch_sizes == [2, 2, 1]
+
+        # Summary columns on wsi["tiles"]
+        tiles = decision_wsi["tiles"]
+        assert "tissue_label" in tiles.columns
+        assert "tissue_prob" in tiles.columns
+        assert "necrosis" in tiles.columns
+        assert "til_grade" in tiles.columns
+        scores = tiles["til_grade"].to_numpy()
+        assert scores.dtype == np.float32
         assert np.all(np.diff(scores) > 0)
 
-        # Confidence columns in obs
-        for q_name in questions:
-            conf = adata.obs[f"{q_name}_confidence"].to_numpy()
-            assert conf.dtype == np.float32
-            assert np.all((conf >= 0.0) & (conf <= 1.0))
-
-        # Probs & logits DataFrames in obsm with option column labels
-        probs_df = adata.obsm["tissue_type_probs"]
-        assert isinstance(probs_df, pd.DataFrame)
-        assert list(probs_df.columns) == ["tumor", "stroma", "necrosis", "other"]
-        np.testing.assert_allclose(probs_df.to_numpy().sum(axis=1), 1.0, atol=1e-5)
-
-        yesno_probs = adata.obsm["has_mitosis_probs"]
-        assert isinstance(yesno_probs, pd.DataFrame)
-        assert list(yesno_probs.columns) == ["yes", "no"]
-
-        score_probs = adata.obsm["grade_probs"]
-        assert isinstance(score_probs, pd.DataFrame)
-        assert list(score_probs.columns) == ["0", "1", "2", "3"]
+        # Full probability table
+        adata = decision_wsi.tables["pathjev_panel"]
+        # 4 (tissue + other) + 2 (yes/no) + 4 (score 0..3) = 10 columns
+        assert adata.shape == (5, 10)
+        assert list(adata.var_names) == [
+            "tissue:tumor",
+            "tissue:stroma",
+            "tissue:normal",
+            "tissue:other",
+            "necrosis:yes",
+            "necrosis:no",
+            "til_grade:0",
+            "til_grade:1",
+            "til_grade:2",
+            "til_grade:3",
+        ]
+        # Verify til_grade expected value matches probs @ scale_values
+        til_probs = adata[:, adata.var["question"] == "til_grade"].X
         np.testing.assert_allclose(
-            score_probs.to_numpy() @ np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32),
+            til_probs @ np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32),
             scores,
             atol=1e-5,
         )
-
-        logits_df = adata.obsm["tissue_type_logits"]
-        assert isinstance(logits_df, pd.DataFrame)
-        assert list(logits_df.columns) == ["tumor", "stroma", "necrosis", "other"]
-
-        # JSON/HDF5-safe uns metadata
-        assert adata.uns["model"] == "mock-decision"
-        assert adata.uns["tile_key"] == "tiles"
-        assert adata.uns["options"]["tissue_type"] == [
+        # Logits stored automatically in obsm when returned by model
+        assert isinstance(adata.obsm["tissue_logits"], pd.DataFrame)
+        assert list(adata.obsm["tissue_logits"].columns) == [
             "tumor",
             "stroma",
-            "necrosis",
+            "normal",
             "other",
         ]
-        assert adata.uns["options"]["has_mitosis"] == ["yes", "no"]
-        assert adata.uns["options"]["grade"] == ["0", "1", "2", "3"]
+        # Provenance in uns["decisions"] is JSON-serializable
+        assert adata.uns["decisions"]["model"] == "mock-decision"
+        assert adata.uns["decisions"]["tile_key"] == "tiles"
         for q_name, q in questions.items():
-            assert adata.uns["questions"][q_name] == q.to_dict()
-        # Verify the entire uns dictionary is JSON-serializable
+            assert adata.uns["decisions"]["questions"][q_name] == q.to_dict()
         json.dumps(adata.uns)
 
-    def test_single_question_and_sequence_questions(self, decision_wsi):
+    def test_level4_cascaded_tile_mask(self, decision_wsi):
+        # Stage 1: classify tissue
+        tile_decision(
+            decision_wsi,
+            MockDecisionModel(),
+            question="Tissue type?",
+            options=["tumor", "stroma"],
+            key_added="tissue",
+            device="cpu",
+            pbar=False,
+        )
+        mask = decision_wsi["tiles"]["tissue_label"] == "tumor"
+        n_selected = int(mask.sum())
+        assert 0 < n_selected < 5
+
+        # Stage 2: only grade tiles predicted as tumor
+        stage2_model = MockDecisionModel(emit_logits=True)
+        tile_decision(
+            decision_wsi,
+            stage2_model,
+            questions={
+                "gleason": Choice("Gleason?", ["gp3", "gp4", "gp5"]),
+                "mitosis": YesNo("Mitosis?"),
+                "grade": Score("Grade?", [0, 1, 2]),
+            },
+            tile_mask=mask,
+            key_added="tumor_grading",
+            batch_size=2,
+            device="cpu",
+            pbar=False,
+        )
+        # Only selected tiles were evaluated
+        assert sum(stage2_model.batch_sizes) == n_selected
+
+        tiles = decision_wsi["tiles"]
+        skipped = ~mask.to_numpy()
+        active = mask.to_numpy()
+
+        # Active tiles have valid values; skipped tiles have NaN / missing
+        assert tiles["gleason_label"].iloc[active].notna().all()
+        assert tiles["gleason_label"].iloc[skipped].isna().all()
+        assert np.all(np.isfinite(tiles["gleason_prob"].to_numpy()[active]))
+        assert np.all(np.isnan(tiles["gleason_prob"].to_numpy()[skipped]))
+        assert np.all(np.isfinite(tiles["mitosis"].to_numpy()[active]))
+        assert np.all(np.isnan(tiles["mitosis"].to_numpy()[skipped]))
+        assert np.all(np.isfinite(tiles["grade"].to_numpy()[active]))
+        assert np.all(np.isnan(tiles["grade"].to_numpy()[skipped]))
+
+        adata = decision_wsi.tables["tumor_grading"]
+        assert adata.n_obs == 5
+        assert np.all(np.isfinite(adata.X[active]))
+        assert np.all(np.isnan(adata.X[skipped]))
+        assert np.all(np.isnan(adata.obsm["gleason_logits"].to_numpy()[skipped]))
+
+    def test_all_false_tile_mask_skips_inference(self, decision_wsi):
         model = MockDecisionModel()
-
-        # Single unnamed Question -> key "q0"
         tile_decision(
             decision_wsi,
             model,
-            YesNo("Contains tumor?"),
-            key_added="single_unnamed",
+            question="Tissue?",
+            options=["a", "b"],
+            tile_mask=[False] * 5,
+            key_added="masked_out",
             device="cpu",
             pbar=False,
         )
-        assert "q0" in decision_wsi.tables["single_unnamed"].obs.columns
+        assert model.batch_sizes == []
+        tiles = decision_wsi["tiles"]
+        assert tiles["masked_out_label"].isna().all()
+        assert np.all(np.isnan(tiles["masked_out_prob"].to_numpy()))
+        adata = decision_wsi.tables["masked_out"]
+        assert adata.shape == (5, 2)
+        assert np.all(np.isnan(adata.X))
 
-        # Sequence of named and unnamed Questions
+
+class TestTileDecisionFeatures:
+    def test_default_table_key_and_question_object(self, decision_wsi):
+        model = MockDecisionModel()
         tile_decision(
             decision_wsi,
             model,
-            [
+            question=Score("Grade?", [0, 1, 2], name="grade"),
+            device="cpu",
+            pbar=False,
+        )
+        assert "mock-decision_tiles_decisions" in decision_wsi.tables
+        assert "grade" in decision_wsi["tiles"].columns
+
+    def test_sequence_questions(self, decision_wsi):
+        model = MockDecisionModel()
+        tile_decision(
+            decision_wsi,
+            model,
+            questions=[
                 Choice("Tissue?", ["tumor", "normal"], name="tissue"),
-                Score("Grade?", [0, 1, 2]),
+                YesNo("Necrosis?"),
             ],
-            key_added="seq_questions",
             device="cpu",
             pbar=False,
         )
-        obs_cols = decision_wsi.tables["seq_questions"].obs.columns
-        assert "tissue" in obs_cols
-        assert "q1" in obs_cols
+        tiles = decision_wsi["tiles"]
+        assert "tissue_label" in tiles.columns
+        assert "tissue_prob" in tiles.columns
+        assert "q1" in tiles.columns
 
-    def test_registry_resolution_load_kws_and_decide_kws(
-        self, decision_wsi, monkeypatch
-    ):
+    def test_registry_resolution_and_model_kwargs(self, decision_wsi, monkeypatch):
         created: list[MockDecisionModel] = []
 
         class SpyRegisteredModel(MockDecisionModel):
-            def __init__(self, device=None, extra_opt=None):
-                super().__init__(device=device, extra_opt=extra_opt)
+            def __init__(self, device=None):
+                super().__init__(device=device)
                 created.append(self)
 
         monkeypatch.setitem(MODEL_REGISTRY, "mock-reg-decision", SpyRegisteredModel)
@@ -298,54 +438,18 @@ class TestTileDecisionCore:
         tile_decision(
             decision_wsi,
             "mock-reg-decision",
-            YesNo("Tumor?", name="tumor"),
+            question="Tumor?",
+            key_added="tumor",
             device="cpu",
-            load_kws={"extra_opt": "custom"},
-            decide_kws={"modality": "IHC"},
             pbar=False,
+            modality="IHC",
         )
-
-        assert "mock-reg-decision_tiles" in decision_wsi.tables
+        assert "tumor" in decision_wsi.tables
         assert len(created) == 1
         assert created[0].init_device == "cpu"
-        assert created[0].extra_opt == "custom"
-        assert created[0].seen_decide_kws == [{"modality": "IHC"}]
+        assert created[0].seen_model_kwargs == [{"modality": "IHC"}]
 
-    def test_registry_model_without_device_init_arg(self, decision_wsi, monkeypatch):
-        class NoDeviceInitModel(MockDecisionModel):
-            def __init__(self):
-                super().__init__()
-
-        monkeypatch.setitem(MODEL_REGISTRY, "no-dev-decision", NoDeviceInitModel)
-        tile_decision(
-            decision_wsi,
-            "no-dev-decision",
-            YesNo("Tumor?", name="tumor"),
-            device="cpu",
-            pbar=False,
-        )
-        assert "no-dev-decision_tiles" in decision_wsi.tables
-
-    def test_storage_flags_and_continuous_score_without_probs(self, decision_wsi):
-        model = MockDecisionModel(emit_logits=True)
-        tile_decision(
-            decision_wsi,
-            model,
-            Choice("Tissue?", ["a", "b"], name="t"),
-            key_added="minimal",
-            device="cpu",
-            pbar=False,
-            store_probs=False,
-            store_confidence=False,
-            store_logits=False,
-        )
-        adata = decision_wsi.tables["minimal"]
-        assert "t" in adata.obs.columns
-        assert "t_confidence" not in adata.obs.columns
-        assert "t_probs" not in adata.obsm
-        assert "t_logits" not in adata.obsm
-
-        # Continuous score model returning probs=None, confidence=None, options=None
+    def test_continuous_score_model_without_probs(self, decision_wsi):
         class ContinuousScoreModel(DecisionModel):
             def __init__(self):
                 self.model = torch.nn.Identity()
@@ -366,20 +470,16 @@ class TestTileDecisionCore:
         tile_decision(
             decision_wsi,
             ContinuousScoreModel(),
-            Score("Severity", [0, 1, 2], name="sev"),
+            question=Score("Severity", [0, 1, 2], name="sev"),
             key_added="continuous",
             device="cpu",
             pbar=False,
         )
-        cont = decision_wsi.tables["continuous"]
-        assert "sev" in cont.obs.columns
-        assert "sev_confidence" not in cont.obs.columns
-        assert "sev_probs" not in cont.obsm
-        assert cont.uns["options"] == {}
+        assert "sev" in decision_wsi["tiles"].columns
+        adata = decision_wsi.tables["continuous"]
+        assert adata.shape == (5, 0)
 
     def test_duck_typed_decision_model_protocol(self, decision_wsi):
-        """A duck-typed DecisionModelProtocol without validate_questions works."""
-
         class DuckDecisionModel:
             model = None
             name = "duck-decision"
@@ -410,12 +510,14 @@ class TestTileDecisionCore:
         tile_decision(
             decision_wsi,
             DuckDecisionModel(),
-            YesNo("Tumor?", name="tumor"),
+            question="Tumor?",
+            key_added="tumor",
             device="cpu",
             pbar=False,
         )
-        adata = decision_wsi.tables["duck-decision_tiles"]
-        assert bool(adata.obs["tumor"].all()) is True
+        np.testing.assert_allclose(
+            decision_wsi["tiles"]["tumor"].to_numpy(), 0.8, atol=1e-6
+        )
 
     def test_custom_transform_and_tile_key(self, decision_wsi):
         custom_tiles = gpd.GeoDataFrame(
@@ -432,25 +534,81 @@ class TestTileDecisionCore:
         tile_decision(
             decision_wsi,
             MockDecisionModel(),
-            YesNo("Tumor?", name="tumor"),
+            question="Tumor?",
             tile_key="custom_tiles",
             transform=custom_tf,
+            key_added="tumor",
             device="cpu",
             pbar=False,
         )
         assert len(seen_calls) == 3
-        adata = decision_wsi.tables["mock-decision_custom_tiles"]
-        assert adata.n_obs == 3
-        assert list(adata.obs["tile_id"]) == [0, 1, 2]
+        assert len(decision_wsi["custom_tiles"]["tumor"]) == 3
+        assert decision_wsi.tables["tumor"].n_obs == 3
 
 
 class TestTileDecisionErrors:
+    def test_missing_or_both_question_args(self, decision_wsi):
+        with pytest.raises(ValueError, match="either `question` or `questions`"):
+            tile_decision(decision_wsi, MockDecisionModel(), device="cpu", pbar=False)
+
+        with pytest.raises(ValueError, match="not both"):
+            tile_decision(
+                decision_wsi,
+                MockDecisionModel(),
+                question="Tumor?",
+                questions=[YesNo("Necrosis?")],
+                device="cpu",
+                pbar=False,
+            )
+
+    def test_options_or_allow_other_misuse(self, decision_wsi):
+        with pytest.raises(ValueError, match="only be used with `question`"):
+            tile_decision(
+                decision_wsi,
+                MockDecisionModel(),
+                questions=[YesNo("Tumor?")],
+                options=["a", "b"],
+                device="cpu",
+                pbar=False,
+            )
+
+        with pytest.raises(ValueError, match="`allow_other=True` requires `options`"):
+            tile_decision(
+                decision_wsi,
+                MockDecisionModel(),
+                question="Tumor?",
+                allow_other=True,
+                device="cpu",
+                pbar=False,
+            )
+
+        with pytest.raises(ValueError, match="cannot be combined"):
+            tile_decision(
+                decision_wsi,
+                MockDecisionModel(),
+                question=YesNo("Tumor?"),
+                options=["yes", "no"],
+                device="cpu",
+                pbar=False,
+            )
+
+    def test_invalid_tile_mask_length(self, decision_wsi):
+        with pytest.raises(ValueError, match="tile_mask"):
+            tile_decision(
+                decision_wsi,
+                MockDecisionModel(),
+                question="Tumor?",
+                tile_mask=[True, False],
+                device="cpu",
+                pbar=False,
+            )
+
     def test_invalid_batch_size(self, decision_wsi):
         with pytest.raises(ValueError, match="batch_size"):
             tile_decision(
                 decision_wsi,
                 MockDecisionModel(),
-                YesNo("Tumor?"),
+                question="Tumor?",
                 batch_size=0,
                 device="cpu",
                 pbar=False,
@@ -461,7 +619,7 @@ class TestTileDecisionErrors:
             tile_decision(
                 decision_wsi,
                 "nonexistent-decision-model",
-                YesNo("Tumor?"),
+                question="Tumor?",
                 device="cpu",
                 pbar=False,
             )
@@ -471,7 +629,7 @@ class TestTileDecisionErrors:
             tile_decision(
                 decision_wsi,
                 object(),
-                YesNo("Tumor?"),
+                question="Tumor?",
                 device="cpu",
                 pbar=False,
             )
@@ -484,7 +642,7 @@ class TestTileDecisionErrors:
             tile_decision(
                 decision_wsi,
                 SlideDecisionModel(),
-                YesNo("Tumor?"),
+                question="Tumor?",
                 device="cpu",
                 pbar=False,
             )
@@ -497,31 +655,7 @@ class TestTileDecisionErrors:
             tile_decision(
                 decision_wsi,
                 ChoiceOnlyModel(),
-                YesNo("Tumor?"),
-                device="cpu",
-                pbar=False,
-            )
-
-    @pytest.mark.parametrize("bad_name", ["tile_id", "library_id"])
-    def test_reserved_question_name_rejected(self, decision_wsi, bad_name):
-        with pytest.raises(ValueError, match="reserved"):
-            tile_decision(
-                decision_wsi,
-                MockDecisionModel(),
-                YesNo("Tumor?", name=bad_name),
-                device="cpu",
-                pbar=False,
-            )
-
-    def test_confidence_column_collision_rejected(self, decision_wsi):
-        with pytest.raises(ValueError, match="collides"):
-            tile_decision(
-                decision_wsi,
-                MockDecisionModel(),
-                {
-                    "tumor": YesNo("Tumor?"),
-                    "tumor_confidence": YesNo("High confidence?"),
-                },
+                question="Tumor?",
                 device="cpu",
                 pbar=False,
             )
@@ -534,7 +668,7 @@ class TestTileDecisionErrors:
             tile_decision(
                 decision_wsi,
                 MockDecisionModel(),
-                YesNo("Tumor?"),
+                question="Tumor?",
                 tile_key="tiles",
                 device="cpu",
                 pbar=False,
@@ -566,7 +700,7 @@ class TestTileDecisionErrors:
             tile_decision(
                 decision_wsi,
                 BadOutputModel(),
-                YesNo("Tumor?"),
+                question="Tumor?",
                 batch_size=2,
                 device="cpu",
                 pbar=False,
@@ -588,7 +722,6 @@ class TestPathJevPCompatibility:
             QuestionPrimitive.yes_no,
             QuestionPrimitive.score,
         }.issubset(PathJevP.supported_primitives)
-        # Verify an uninitialized shell satisfies DecisionModelProtocol
         shell = object.__new__(PathJevP)
         assert isinstance(shell, DecisionModelProtocol)
         assert shell.get_transform() is not None
