@@ -2,15 +2,29 @@ from __future__ import annotations
 
 import re
 import tempfile
-from typing import TYPE_CHECKING
+from contextlib import nullcontext
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import cv2
 import numpy as np
+import shapely
 from spatialdata.models import Image2DModel
-from spatialdata.transformations import Scale
+from spatialdata.transformations import Scale, Sequence, Translation
 from wsidata import WSIData
 
 from lazyslide import _api
+from lazyslide._checkpoint import (
+    CheckpointManager,
+    COWBlockAccumulator,
+    _atomic_save_npy,
+    _fsync_dir,
+    advise_dontneed,
+    fingerprint_amp,
+    fingerprint_model,
+    fingerprint_tiles,
+    resumable_subset,
+)
 from lazyslide._const import Key
 from lazyslide._utils import default_pbar
 
@@ -21,6 +35,8 @@ if TYPE_CHECKING:
         TilePredictionModelProtocol,
         VirtualStainModelProtocol,
     )
+
+_BOUNDS_CHUNK_SIZE = 500_000
 
 
 def virtual_stain(
@@ -42,6 +58,10 @@ def virtual_stain(
     compile: bool | None = None,
     compile_kws: dict | None = None,
     postprocess: bool = False,
+    canvas: Literal["slide", "tiles"] = "slide",
+    checkpoint: str | Path | None = None,
+    checkpoint_interval: float | None = None,
+    checkpoint_mode: Literal["resume", "overwrite"] = "resume",
 ):
     """
     Translate the :term:`H&E` images to :term:`multiplexed images`.
@@ -99,7 +119,27 @@ def virtual_stain(
         ``--postprocess_image`` in the ROSIE codebase: per channel, values up to
         the 90th percentile become 0 and the 99.9th percentile becomes 255.
         Off by default, as upstream: use the raw values for quantitative
-        analysis. Only ROSIE has this post-processing.
+        analysis. Only ROSIE has this post-processing. When processing a slide
+        in spatial chunks, keep ``postprocess=False`` and normalize globally
+        after merging.
+    canvas : {"slide", "tiles"}, default: "slide"
+        Spatial extent of the allocated output image. ``"slide"`` allocates a
+        full-slide canvas; ``"tiles"`` allocates only the bounding box covered
+        by ``tile_key`` and attaches a ``Scale`` + ``Translation`` transform so
+        the image still aligns in global slide coordinates.
+    checkpoint : str or Path, optional
+        Directory path for saving and resuming run progress. When provided,
+        intermediate outputs are persisted periodically so preempted or
+        interrupted runs resume automatically on re-invocation. The directory
+        is kept on completion (and backs the returned memmap image until
+        ``wsi.write()`` persists it).
+    checkpoint_interval : float, optional
+        Minimum interval in seconds between checkpoint flushes. If None, uses
+        ``settings.checkpoint_interval``. Set to ``0`` to flush every batch.
+    checkpoint_mode : {"resume", "overwrite"}, default: "resume"
+        How to handle an existing checkpoint at ``checkpoint``. ``"resume"``
+        validates compatibility and continues from the last committed tile;
+        ``"overwrite"`` discards previous checkpoint artifacts and starts fresh.
 
     Returns
     -------
@@ -130,11 +170,18 @@ def virtual_stain(
     from lazyslide_models.style_transfer import ROSIE
     from torch.utils.data import DataLoader
 
+    if canvas not in ("slide", "tiles"):
+        raise ValueError(f"canvas must be 'slide' or 'tiles', got {canvas!r}.")
+
     device = _api.default_value("device", device)
     pbar = _api.default_value("pbar", pbar)
     tile_spec = wsi.tile_spec(tile_key)
+    tiles_gdf = wsi.shapes[tile_key]
+    if len(tiles_gdf) == 0:
+        raise ValueError(f"Tile table '{tile_key}' is empty.")
 
     # Resolve model name vs model instance
+    raw_model = model
     if isinstance(model, str):
         model_name = model
         staining_model = MODEL_REGISTRY[model]()
@@ -187,61 +234,248 @@ def virtual_stain(
                 f"overwrite another."
             )
 
-    staining_model.to(device)
-    staining_model = _api.maybe_compile(staining_model, compile, compile_kws)
+    ckpt_ctx = nullcontext(None)
+    if checkpoint is not None:
+        model_fp, unverified = fingerprint_model(raw_model, model_name=model_name)
+        fp = {
+            "tiles": fingerprint_tiles(wsi, tile_key),
+            "model": model_fp,
+            "dense": dense,
+            "is_stain": is_stain,
+            "canvas": canvas,
+            "postprocess": bool(postprocess),
+            "output_mpp": getattr(staining_model, "output_mpp", None)
+            if dense
+            else None,
+            "n_channels": n_channels if dense else None,
+        }
+        ckpt_ctx = CheckpointManager(
+            checkpoint,
+            task="virtual_stain",
+            fingerprint=fp,
+            soft_fingerprint=fingerprint_amp(amp, autocast_dtype),
+            unverified_warnings=unverified,
+            mode=checkpoint_mode,
+            interval=checkpoint_interval,
+        )
 
-    ds = wsi.ds.tile_images(transform=staining_model.get_transform(), tile_key=tile_key)
-    loader_kws = _api.loader_kws(device, num_workers, prefetch_factor)
-    non_blocking = loader_kws["pin_memory"]
-    dl = DataLoader(ds, batch_size=batch_size, shuffle=False, **loader_kws)
-
-    # A dense result is a memmap in this directory, and the image stored in
-    # `wsi` keeps mapping it after we return: copying it into memory instead
-    # could need tens of GB for a full-resolution slide. POSIX lets a mapped
-    # file be deleted, so cleanup succeeds there. Windows refuses, and without
-    # ignore_cleanup_errors that aborted virtual_stain for every dense model.
-    # On Windows the file is left in the temp directory instead.
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
-        with default_pbar(disable=not pbar) as progress_bar:
-            task = progress_bar.add_task("Creating new stains", total=len(ds))
-
-            def predictions():
-                amp_ctx = _api.autocast(device, amp, autocast_dtype)
-                with amp_ctx, torch.inference_mode():
-                    for batch in dl:
-                        image = batch["image"].to(device, non_blocking=non_blocking)
-                        yield batch, staining_model.predict(image)
-                        progress_bar.update(task, advance=len(batch["image"]))
-
-            if dense:
-                image, scale = _stitch_dense(
-                    wsi, tile_spec, staining_model, predictions(), tmpdir, n_channels
-                )
-                channel_names = None if is_stain else list(staining_model.channel_names)
-            else:
-                image, channel_names, scale = _render_per_tile(
-                    wsi, tile_spec, staining_model, predictions(), postprocess
-                )
-            progress_bar.refresh()
-
-        # The memmap backing a dense image lives in tmpdir, so store it here.
-        transform = {"global": Scale(list(scale), axes=("y", "x"))}
-        if is_stain:
-            # RGB-major: channels 3i to 3i + 2 are stains[i].
-            for i, key in enumerate(stain_keys):
-                wsi.images[key] = Image2DModel.parse(
-                    data=image[..., 3 * i : 3 * i + 3].transpose(2, 0, 1),
-                    dims=["c", "y", "x"],
-                    c_coords=["r", "g", "b"],
-                    transformations=transform,
-                )
+    with ckpt_ctx as ckpt:
+        if ckpt is not None and ckpt.is_completed:
+            image, channel_names, scale, origin_yx = _load_completed_checkpoint(
+                ckpt, is_stain
+            )
         else:
-            wsi.images[image_key] = Image2DModel.parse(
-                data=image.transpose(2, 0, 1),
+            staining_model.to(device)
+            staining_model = _api.maybe_compile(staining_model, compile, compile_kws)
+
+            ds = wsi.ds.tile_images(
+                transform=staining_model.get_transform(), tile_key=tile_key
+            )
+            n_tiles = len(ds)
+            start_idx = ckpt.next_tile_idx if ckpt is not None else 0
+            run_ds = resumable_subset(ds, start_idx) if start_idx < n_tiles else None
+            loader_kws = _api.loader_kws(device, num_workers, prefetch_factor)
+            non_blocking = loader_kws["pin_memory"]
+            dl = (
+                DataLoader(run_ds, batch_size=batch_size, shuffle=False, **loader_kws)
+                if run_ds is not None
+                else []
+            )
+
+            # A dense result (without checkpoint) is a memmap in this directory,
+            # and the image stored in `wsi` keeps mapping it after we return.
+            # POSIX lets a mapped file be deleted; Windows refuses, so
+            # ignore_cleanup_errors prevents aborting virtual_stain there.
+            tmpdir_ctx = (
+                nullcontext(None)
+                if ckpt is not None
+                else tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+            )
+            with tmpdir_ctx as tmpdir:
+                sig_ctx = ckpt.guard_signals() if ckpt is not None else nullcontext()
+                with sig_ctx, default_pbar(disable=not pbar) as progress_bar:
+                    task = progress_bar.add_task(
+                        "Creating new stains", total=n_tiles, completed=start_idx
+                    )
+
+                    def predictions():
+                        amp_ctx = _api.autocast(device, amp, autocast_dtype)
+                        with amp_ctx, torch.inference_mode():
+                            for batch in dl:
+                                image_batch = batch["image"].to(
+                                    device, non_blocking=non_blocking
+                                )
+                                yield batch, staining_model.predict(image_batch)
+                                progress_bar.update(task, advance=len(batch["image"]))
+
+                    if dense:
+                        image, scale, origin_yx = _stitch_dense(
+                            wsi,
+                            tile_key,
+                            tile_spec,
+                            staining_model,
+                            predictions(),
+                            tmpdir,
+                            n_channels,
+                            canvas=canvas,
+                            ckpt=ckpt,
+                            start_idx=start_idx,
+                            n_tiles=n_tiles,
+                        )
+                        channel_names = (
+                            None if is_stain else list(staining_model.channel_names)
+                        )
+                    else:
+                        image, channel_names, scale, origin_yx = _render_per_tile(
+                            wsi,
+                            tile_key,
+                            tile_spec,
+                            staining_model,
+                            predictions(),
+                            postprocess,
+                            canvas=canvas,
+                            ckpt=ckpt,
+                            start_idx=start_idx,
+                            n_tiles=n_tiles,
+                        )
+                    progress_bar.refresh()
+
+                transform = _build_transform(scale, origin_yx)
+                _store_virtual_stain(
+                    wsi,
+                    image,
+                    image_key,
+                    is_stain,
+                    stain_keys if is_stain else None,
+                    channel_names,
+                    transform,
+                )
+                return
+
+        transform = _build_transform(scale, origin_yx)
+        _store_virtual_stain(
+            wsi,
+            image,
+            image_key,
+            is_stain,
+            stain_keys if is_stain else None,
+            channel_names,
+            transform,
+        )
+
+
+def _build_transform(scale: tuple[float, float], origin_yx: tuple[float, float]):
+    scale_tf = Scale(list(scale), axes=("y", "x"))
+    if origin_yx[0] == 0.0 and origin_yx[1] == 0.0:
+        return {"global": scale_tf}
+    return {
+        "global": Sequence(
+            [scale_tf, Translation([origin_yx[0], origin_yx[1]], axes=("y", "x"))]
+        )
+    }
+
+
+def _store_virtual_stain(
+    wsi: WSIData,
+    image: np.ndarray,
+    image_key: str,
+    is_stain: bool,
+    stain_keys: list[str] | None,
+    channel_names: list[str] | None,
+    transform: dict,
+) -> None:
+    if is_stain:
+        assert stain_keys is not None
+        # RGB-major: channels 3i to 3i + 2 are stains[i].
+        for i, key in enumerate(stain_keys):
+            wsi.images[key] = Image2DModel.parse(
+                data=image[..., 3 * i : 3 * i + 3].transpose(2, 0, 1),
                 dims=["c", "y", "x"],
-                c_coords=channel_names,
+                c_coords=["r", "g", "b"],
                 transformations=transform,
             )
+    else:
+        wsi.images[image_key] = Image2DModel.parse(
+            data=image.transpose(2, 0, 1),
+            dims=["c", "y", "x"],
+            c_coords=channel_names,
+            transformations=transform,
+        )
+
+
+def _load_completed_checkpoint(ckpt: CheckpointManager, is_stain: bool):
+    meta = ckpt.meta
+    final_path = ckpt.dir / meta["final_file"]
+    image = np.load(final_path, mmap_mode="r")
+    scale = tuple(meta["scale"])
+    origin_yx = tuple(meta["origin_yx"])
+    channel_names = None if is_stain else list(meta["channel_names"])
+    return image, channel_names, scale, origin_yx
+
+
+def _tile_bounds_extents(
+    wsi: WSIData, tile_key: str
+) -> tuple[float, float, float, float]:
+    """Compute (minx, miny, maxx, maxy) over ``tile_key`` in bounded RAM."""
+    geoms = np.asarray(wsi.shapes[tile_key].geometry)
+    minx = np.inf
+    miny = np.inf
+    maxx = -np.inf
+    maxy = -np.inf
+    for start in range(0, len(geoms), _BOUNDS_CHUNK_SIZE):
+        b = shapely.bounds(geoms[start : start + _BOUNDS_CHUNK_SIZE])
+        minx = min(minx, float(b[:, 0].min()))
+        miny = min(miny, float(b[:, 1].min()))
+        maxx = max(maxx, float(b[:, 2].max()))
+        maxy = max(maxy, float(b[:, 3].max()))
+    return minx, miny, maxx, maxy
+
+
+def _tile_grid_extents(
+    wsi: WSIData, tile_key: str, tile_spec
+) -> tuple[int, int, int, int]:
+    """Compute (r_min, r_max, c_min, c_max) from tile origins in bounded RAM."""
+    sy, sx = tile_spec.base_stride_height, tile_spec.base_stride_width
+    geoms = np.asarray(wsi.shapes[tile_key].geometry)
+    r_min = None
+    r_max = None
+    c_min = None
+    c_max = None
+    for start in range(0, len(geoms), _BOUNDS_CHUNK_SIZE):
+        b = shapely.bounds(geoms[start : start + _BOUNDS_CHUNK_SIZE])
+        xs = b[:, 0].astype(np.int64)
+        ys = b[:, 1].astype(np.int64)
+        rs, cs = ys // sy, xs // sx
+        cur_rmin, cur_rmax = int(rs.min()), int(rs.max())
+        cur_cmin, cur_cmax = int(cs.min()), int(cs.max())
+        r_min = cur_rmin if r_min is None else min(r_min, cur_rmin)
+        r_max = cur_rmax if r_max is None else max(r_max, cur_rmax)
+        c_min = cur_cmin if c_min is None else min(c_min, cur_cmin)
+        c_max = cur_cmax if c_max is None else max(c_max, cur_cmax)
+    assert (
+        r_min is not None
+        and r_max is not None
+        and c_min is not None
+        and c_max is not None
+    )
+    return r_min, r_max, c_min, c_max
+
+
+def _all_tile_grid_indices(
+    wsi: WSIData, tile_key: str, tile_spec, r0: int, c0: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Derive all tile grid (row, col) indices deterministically from ``tile_key``."""
+    sy, sx = tile_spec.base_stride_height, tile_spec.base_stride_width
+    geoms = np.asarray(wsi.shapes[tile_key].geometry)
+    n = len(geoms)
+    rows = np.empty(n, dtype=np.int64)
+    cols = np.empty(n, dtype=np.int64)
+    for start in range(0, n, _BOUNDS_CHUNK_SIZE):
+        end = min(start + _BOUNDS_CHUNK_SIZE, n)
+        b = shapely.bounds(geoms[start:end])
+        rows[start:end] = b[:, 1].astype(np.int64) // sy - r0
+        cols[start:end] = b[:, 0].astype(np.int64) // sx - c0
+    return rows, cols
 
 
 def _tile_grid_index(ys, xs, tile_spec):
@@ -256,38 +490,154 @@ def _tile_grid_index(ys, xs, tile_spec):
     return ys // tile_spec.base_stride_height, xs // tile_spec.base_stride_width
 
 
-def _render_per_tile(wsi, tile_spec, model, predictions, postprocess):
+def _render_per_tile(
+    wsi,
+    tile_key,
+    tile_spec,
+    model,
+    predictions,
+    postprocess,
+    *,
+    canvas: Literal["slide", "tiles"] = "slide",
+    ckpt: CheckpointManager | None = None,
+    start_idx: int = 0,
+    n_tiles: int = 0,
+):
     """One pixel per tile, optionally with ROSIE's display stretch."""
     sy, sx = tile_spec.base_stride_height, tile_spec.base_stride_width
     height, width = wsi.properties.shape[:2]
-    grid = (-(-height // sy), -(-width // sx))  # ceil division
 
-    image = channel_names = None
-    rows, cols = [], []
-    for batch, out in predictions:
-        if image is None:
-            channel_names = list(model.columns or out)
-            for name in channel_names:
-                kind = np.asarray(out[name]).dtype.kind
-                if kind not in "biuf":
-                    raise TypeError(
-                        f"virtual_stain renders per-tile values as an image, so "
-                        f"every column must be numeric; column {name!r} has "
-                        f"dtype kind {kind!r}."
+    if canvas == "tiles":
+        r0, r_max, c0, c_max = _tile_grid_extents(wsi, tile_key, tile_spec)
+        grid = (r_max - r0 + 1, c_max - c0 + 1)
+        origin_yx = (float(r0 * sy), float(c0 * sx))
+    else:
+        r0, c0 = 0, 0
+        grid = (-(-height // sy), -(-width // sx))  # ceil division
+        origin_yx = (0.0, 0.0)
+
+    raw_path = (ckpt.dir / "raw.npy") if ckpt is not None else None
+    image = None
+    channel_names = None
+
+    if (
+        ckpt is not None
+        and start_idx > 0
+        and raw_path is not None
+        and raw_path.exists()
+    ):
+        channel_names = list(ckpt.meta["channel_names"])
+        image = np.load(raw_path, mmap_mode="r+")
+
+    processed = start_idx
+    try:
+        for batch, out in predictions:
+            if image is None:
+                channel_names = list(model.columns or out)
+                for name in channel_names:
+                    kind = np.asarray(out[name]).dtype.kind
+                    if kind not in "biuf":
+                        raise TypeError(
+                            f"virtual_stain renders per-tile values as an image, so "
+                            f"every column must be numeric; column {name!r} has "
+                            f"dtype kind {kind!r}."
+                        )
+                shape = (*grid, len(channel_names))
+                if raw_path is not None:
+                    image = np.lib.format.open_memmap(
+                        raw_path, mode="w+", dtype=np.float32, shape=shape
                     )
-            image = np.zeros((*grid, len(channel_names)), dtype=np.float32)
+                else:
+                    image = np.zeros(shape, dtype=np.float32)
 
-        values = np.stack(
-            [np.asarray(out[n], dtype=np.float32) for n in channel_names], -1
+            values = np.stack(
+                [np.asarray(out[n], dtype=np.float32) for n in channel_names], -1
+            )
+            r, c = _tile_grid_index(batch["y"], batch["x"], tile_spec)
+            image[r - r0, c - c0] = values
+            processed += len(batch["y"])
+
+            if ckpt is not None and (
+                ckpt.interrupted_signal is not None or ckpt.should_flush()
+            ):
+                advise_dontneed(image, raw_path)
+                ckpt.commit(
+                    {
+                        "next_tile_idx": processed,
+                        "meta": {
+                            "channel_names": channel_names,
+                            "scale": [sy, sx],
+                            "origin_yx": list(origin_yx),
+                        },
+                    }
+                )
+                ckpt.raise_if_interrupted()
+    except KeyboardInterrupt:
+        if ckpt is not None and image is not None and channel_names is not None:
+            advise_dontneed(image, raw_path)
+            ckpt.commit(
+                {
+                    "next_tile_idx": processed,
+                    "meta": {
+                        "channel_names": channel_names,
+                        "scale": [sy, sx],
+                        "origin_yx": list(origin_yx),
+                    },
+                }
+            )
+        raise
+
+    if ckpt is not None and image is not None and channel_names is not None:
+        advise_dontneed(image, raw_path)
+        ckpt.commit(
+            {
+                "next_tile_idx": processed,
+                "meta": {
+                    "channel_names": channel_names,
+                    "scale": [sy, sx],
+                    "origin_yx": list(origin_yx),
+                },
+            }
         )
-        r, c = _tile_grid_index(batch["y"], batch["x"], tile_spec)
-        image[r, c] = values
-        rows.extend(r.tolist())
-        cols.extend(c.tolist())
+
+    assert image is not None and channel_names is not None
 
     if postprocess:
-        image = _rosie_postprocess(image, rows, cols)
-    return image, channel_names, (sy, sx)
+        rows, cols = _all_tile_grid_indices(wsi, tile_key, tile_spec, r0, c0)
+        if ckpt is not None:
+            # Never mutate raw.npy in-place so a crash mid-postprocess stays resumable.
+            out_img = _rosie_postprocess(np.array(image, copy=True), rows, cols)
+            final_path = ckpt.dir / "final.npy"
+            _atomic_save_npy(final_path, out_img)
+            _fsync_dir(ckpt.dir)
+            image = np.load(final_path, mmap_mode="r")
+            ckpt.mark_completed(
+                {
+                    "next_tile_idx": n_tiles,
+                    "meta": {
+                        "channel_names": channel_names,
+                        "scale": [sy, sx],
+                        "origin_yx": list(origin_yx),
+                        "final_file": "final.npy",
+                    },
+                }
+            )
+        else:
+            image = _rosie_postprocess(image, rows, cols)
+    elif ckpt is not None:
+        ckpt.mark_completed(
+            {
+                "next_tile_idx": n_tiles,
+                "meta": {
+                    "channel_names": channel_names,
+                    "scale": [sy, sx],
+                    "origin_yx": list(origin_yx),
+                    "final_file": "raw.npy",
+                },
+            }
+        )
+
+    return image, channel_names, (sy, sx), origin_yx
 
 
 def _rosie_postprocess(image, rows, cols):
@@ -319,7 +669,20 @@ def _rosie_postprocess(image, rows, cols):
     return image
 
 
-def _stitch_dense(wsi, tile_spec, model, predictions, tmpdir, n_channels):
+def _stitch_dense(
+    wsi,
+    tile_key,
+    tile_spec,
+    model,
+    predictions,
+    tmpdir,
+    n_channels,
+    *,
+    canvas: Literal["slide", "tiles"] = "slide",
+    ckpt: CheckpointManager | None = None,
+    start_idx: int = 0,
+    n_tiles: int = 0,
+):
     """Stitch per-pixel tile predictions into one image, blending overlaps."""
     height, width = wsi.properties.shape[:2]
     if model.output_mpp is None:
@@ -333,15 +696,118 @@ def _stitch_dense(wsi, tile_spec, model, predictions, tmpdir, n_channels):
             )
         scale = wsi.properties.mpp / model.output_mpp
 
-    shape = (int(height * scale), int(width * scale))
+    full_h, full_w = int(height * scale), int(width * scale)
+    if canvas == "tiles":
+        minx, miny, maxx, maxy = _tile_bounds_extents(wsi, tile_key)
+        y0 = max(0, int(miny * scale))
+        x0 = max(0, int(minx * scale))
+        y1 = min(full_h, max(y0 + 1, int(np.ceil(maxy * scale))))
+        x1 = min(full_w, max(x0 + 1, int(np.ceil(maxx * scale))))
+        shape = (y1 - y0, x1 - x0)
+        origin_yx = (float(y0 / scale), float(x0 / scale))
+    else:
+        y0, x0 = 0, 0
+        shape = (full_h, full_w)
+        origin_yx = (0.0, 0.0)
+
+    out_scale = (1 / scale, 1 / scale)
+    mask = None
+
+    if ckpt is not None:
+        acc = COWBlockAccumulator(
+            ckpt.dir / "blocks",
+            shape,
+            n_channels,
+            channels_last=True,
+            active_blocks=ckpt.state.get("blocks"),
+        )
+        processed = start_idx
+
+        def _flush_acc():
+            next_seq = int(ckpt.state.get("block_seq", 0)) + 1
+            new_active, superseded = acc.flush_dirty(next_seq)
+            ckpt.commit(
+                {
+                    "next_tile_idx": processed,
+                    "blocks": new_active,
+                    "block_seq": next_seq,
+                    "meta": {
+                        "scale": list(out_scale),
+                        "origin_yx": list(origin_yx),
+                        "channel_names": (
+                            None
+                            if not hasattr(model, "channel_names")
+                            else list(model.channel_names)
+                        ),
+                    },
+                }
+            )
+            acc.commit_dirty(new_active, superseded)
+
+        mutating_batch = False
+        try:
+            for batch, out in predictions:
+                # float() first: numpy has no bfloat16, which autocast may produce.
+                out = out.detach().float().cpu().numpy()
+                if mask is None:
+                    mask = _blend_mask(*out.shape[-2:])
+                mutating_batch = True
+                for i, tile in enumerate(out):
+                    y = int(batch["y"][i] * scale) - y0
+                    x = int(batch["x"][i] * scale) - x0
+                    weighted = tile.transpose(1, 2, 0) * mask[..., np.newaxis]
+                    acc.add_tile(y, x, weighted, mask)
+                processed += len(out)
+                mutating_batch = False
+
+                if (
+                    ckpt.interrupted_signal is not None
+                    or acc.needs_memory_flush()
+                    or ckpt.should_flush()
+                ):
+                    _flush_acc()
+                    ckpt.raise_if_interrupted()
+        except KeyboardInterrupt:
+            if not mutating_batch:
+                _flush_acc()
+            raise
+
+        if acc.has_dirty() or processed != ckpt.next_tile_idx:
+            _flush_acc()
+
+        final_path = ckpt.dir / "final.npy"
+        image = acc.finalize_to_memmap(final_path)
+        ckpt.mark_completed(
+            {
+                "next_tile_idx": n_tiles,
+                "meta": {
+                    "scale": list(out_scale),
+                    "origin_yx": list(origin_yx),
+                    "channel_names": (
+                        None
+                        if not hasattr(model, "channel_names")
+                        else list(model.channel_names)
+                    ),
+                    "final_file": "final.npy",
+                },
+            }
+        )
+        return image, out_scale, origin_yx
+
+    # Non-checkpoint path: both image and weight are memmap-backed, and
+    # normalization is done row-chunk by row-chunk to avoid full-slide RAM spikes.
     image = np.memmap(
         f"{tmpdir}/image.npy",
         dtype=np.float32,
         mode="w+",
         shape=(*shape, n_channels),
     )
-    weight = np.zeros(shape, dtype=np.float32)
-    mask = None
+    weight = np.memmap(
+        f"{tmpdir}/weight.npy",
+        dtype=np.float32,
+        mode="w+",
+        shape=shape,
+    )
 
     for batch, out in predictions:
         # float() first: numpy has no bfloat16, which autocast may produce.
@@ -349,21 +815,33 @@ def _stitch_dense(wsi, tile_spec, model, predictions, tmpdir, n_channels):
         if mask is None:
             mask = _blend_mask(*out.shape[-2:])
         for i, tile in enumerate(out):
-            y = int(batch["y"][i] * scale)
-            x = int(batch["x"][i] * scale)
+            y = int(batch["y"][i] * scale) - y0
+            x = int(batch["x"][i] * scale) - x0
+            y_start = max(0, y)
+            x_start = max(0, x)
             y2 = min(y + tile.shape[1], shape[0])
             x2 = min(x + tile.shape[2], shape[1])
-            if y2 <= y or x2 <= x:
+            if y2 <= y_start or x2 <= x_start:
                 continue
-            m = mask[: y2 - y, : x2 - x]
-            image[y:y2, x:x2] += (
-                tile[:, : y2 - y, : x2 - x].transpose(1, 2, 0) * m[..., None]
+            ty0, tx0 = y_start - y, x_start - x
+            ty1, tx1 = ty0 + (y2 - y_start), tx0 + (x2 - x_start)
+            m = mask[ty0:ty1, tx0:tx1]
+            image[y_start:y2, x_start:x2] += (
+                tile[:, ty0:ty1, tx0:tx1].transpose(1, 2, 0) * m[..., None]
             )
-            weight[y:y2, x:x2] += m
+            weight[y_start:y2, x_start:x2] += m
 
-    covered = weight > 0
-    image[covered] /= weight[covered][:, np.newaxis]
-    return image, (1 / scale, 1 / scale)
+    row_chunk = 256
+    for r_start in range(0, shape[0], row_chunk):
+        r_end = min(r_start + row_chunk, shape[0])
+        w_chunk = weight[r_start:r_end]
+        covered = w_chunk > 0
+        if covered.any():
+            img_chunk = image[r_start:r_end]
+            img_chunk[covered] /= w_chunk[covered, np.newaxis]
+            image[r_start:r_end] = img_chunk
+
+    return image, out_scale, origin_yx
 
 
 def _blend_mask(height, width):

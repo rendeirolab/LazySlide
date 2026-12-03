@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from contextlib import nullcontext
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -10,12 +14,20 @@ from wsidata import WSIData
 from wsidata.io import add_table, update_shapes_data
 
 from lazyslide import _api
+from lazyslide._checkpoint import (
+    CheckpointManager,
+    _atomic_save_npz,
+    _json_safe,
+    fingerprint_amp,
+    fingerprint_model,
+    fingerprint_tiles,
+)
 from lazyslide._const import Key
 from lazyslide._utils import default_pbar
 
 if TYPE_CHECKING:
     import torch
-    from lazyslide_models import DecisionModelProtocol, Question
+    from lazyslide_models import DecisionModelProtocol, DecisionResult, Question
 
 
 def _resolve_questions(
@@ -89,6 +101,148 @@ def _default_options(question: Question) -> tuple[str, ...] | None:
     return None
 
 
+def _fingerprint_tile_mask(mask: np.ndarray | None) -> dict[str, Any] | None:
+    """Return a deterministic fingerprint for a 1-D boolean tile mask."""
+    if mask is None:
+        return None
+    arr = np.ascontiguousarray(mask, dtype=np.bool_)
+    return {
+        "n_active": int(arr.sum()),
+        "blake2b": hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest(),
+    }
+
+
+def _has_opaque_value(val: Any) -> bool:
+    """Return True if ``val`` contains objects not natively represented in JSON."""
+    if val is None or isinstance(val, (bool, int, float, str, Path, np.generic)):
+        return False
+    if isinstance(val, (list, tuple)):
+        return any(_has_opaque_value(x) for x in val)
+    if isinstance(val, dict):
+        return any(_has_opaque_value(v) for v in val.values())
+    return True
+
+
+def _fingerprint_model_kwargs(
+    model_kwargs: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Return a JSON-safe fingerprint for ``model_kwargs`` plus unverified warnings."""
+    fp: dict[str, Any] = {}
+    unverified: list[str] = []
+    for k in sorted(model_kwargs):
+        v = model_kwargs[k]
+        fp[k] = _json_safe(v)
+        if _has_opaque_value(v):
+            unverified.append(
+                f"Non-JSON-serializable model_kwargs[{k!r}] cannot be fully "
+                "verified for changes on resume."
+            )
+    return fp, unverified
+
+
+def _fingerprint_questions(
+    named_questions: Mapping[str, Question],
+) -> list[list[Any]]:
+    """Return an order-preserving fingerprint for ``named_questions``."""
+    entries: list[list[Any]] = []
+    for q_name, q in named_questions.items():
+        q_dict = dict(q.to_dict())
+        # Preserve option ordering (CheckpointManager's _json_safe sorts dict keys).
+        opts = q_dict.get("options")
+        if isinstance(opts, Mapping):
+            q_dict["options"] = [[k, v] for k, v in opts.items()]
+        entries.append([q_name, q_dict])
+    return entries
+
+
+def _write_decision_chunk(
+    chunks_dir: Path,
+    seq: int,
+    question_names: list[str],
+    chunk_results: dict[str, DecisionResult],
+) -> str:
+    """Atomically write one flushed batch of per-question DecisionResults to ``.npz``."""
+    arrays: dict[str, np.ndarray] = {}
+    for qi, q_name in enumerate(question_names):
+        res = chunk_results[q_name]
+        is_string_dtype = res.values.dtype.kind == "T"
+        if res.values.dtype == object or is_string_dtype:
+            vals_list = [
+                x.item() if isinstance(x, np.generic) else x
+                for x in res.values.tolist()
+            ]
+            arrays[f"q{qi}_values_json"] = np.array(json.dumps(vals_list))
+            if is_string_dtype:
+                arrays[f"q{qi}_values_string_dtype"] = np.array(True)
+        else:
+            arrays[f"q{qi}_values"] = np.asarray(res.values)
+        if res.probs is not None:
+            arrays[f"q{qi}_probs"] = np.asarray(res.probs)
+        if res.confidence is not None:
+            arrays[f"q{qi}_confidence"] = np.asarray(res.confidence)
+        if res.logits is not None:
+            arrays[f"q{qi}_logits"] = np.asarray(res.logits)
+        if res.options is not None:
+            arrays[f"q{qi}_options_json"] = np.array(json.dumps(list(res.options)))
+    name = f"chunk_{seq:06d}.npz"
+    _atomic_save_npz(chunks_dir / name, arrays)
+    return name
+
+
+def _load_decision_chunks(
+    chunks_dir: Path,
+    chunk_names: list[str],
+    question_names: list[str],
+) -> dict[str, DecisionResult]:
+    """Load and concatenate all committed ``.npz`` decision chunks."""
+    from lazyslide_models import DecisionResult
+
+    if not chunk_names:
+        return {}
+    per_question: dict[str, list[DecisionResult]] = {
+        q_name: [] for q_name in question_names
+    }
+    for name in chunk_names:
+        with np.load(chunks_dir / name, allow_pickle=False) as npz:
+            files = set(npz.files)
+            for qi, q_name in enumerate(question_names):
+                if f"q{qi}_values_json" in files:
+                    raw_vals = json.loads(str(npz[f"q{qi}_values_json"].item()))
+                    if (
+                        f"q{qi}_values_string_dtype" in files
+                        and hasattr(np, "dtypes")
+                        and hasattr(np.dtypes, "StringDType")
+                    ):
+                        values = np.array(raw_vals, dtype=np.dtypes.StringDType())
+                    else:
+                        values = np.empty(len(raw_vals), dtype=object)
+                        values[:] = raw_vals
+                else:
+                    values = npz[f"q{qi}_values"]
+                probs = npz[f"q{qi}_probs"] if f"q{qi}_probs" in files else None
+                confidence = (
+                    npz[f"q{qi}_confidence"] if f"q{qi}_confidence" in files else None
+                )
+                logits = npz[f"q{qi}_logits"] if f"q{qi}_logits" in files else None
+                options = (
+                    tuple(json.loads(str(npz[f"q{qi}_options_json"].item())))
+                    if f"q{qi}_options_json" in files
+                    else None
+                )
+                per_question[q_name].append(
+                    DecisionResult(
+                        values=values,
+                        probs=probs,
+                        confidence=confidence,
+                        options=options,
+                        logits=logits,
+                    )
+                )
+    return {
+        q_name: DecisionResult.concat(chunks) for q_name, chunks in per_question.items()
+    }
+
+
 def tile_decision(
     wsi: WSIData,
     model: str | DecisionModelProtocol,
@@ -107,6 +261,9 @@ def tile_decision(
     amp: bool | None = None,
     autocast_dtype: torch.dtype | None = None,
     pbar: bool | None = None,
+    checkpoint: str | Path | None = None,
+    checkpoint_interval: float | None = None,
+    checkpoint_mode: Literal["resume", "overwrite"] = "resume",
     **model_kwargs: Any,
 ) -> None:
     """Evaluate structured decision questions over :term:`tiles <tile>`.
@@ -173,6 +330,19 @@ def tile_decision(
         Data type used for automatic mixed precision.
     pbar : bool, optional
         Whether to display a progress bar. If ``None``, uses ``settings.pbar``.
+    checkpoint : str or Path, optional
+        Directory path for saving and resuming run progress. When provided,
+        decision chunks are flushed periodically to disk so interrupted runs
+        resume automatically.
+    checkpoint_interval : float, optional
+        Minimum interval in seconds between checkpoint flushes. If ``None``,
+        uses ``settings.checkpoint_interval``. Set to ``0`` to flush every
+        batch.
+    checkpoint_mode : {"resume", "overwrite"}, default: "resume"
+        How to handle an existing checkpoint at ``checkpoint``. ``"resume"``
+        validates compatibility and continues from the last committed tile;
+        ``"overwrite"`` discards previous checkpoint artifacts and starts
+        fresh.
     **model_kwargs : Any
         Additional keyword arguments forwarded to ``model.decide(...)``
         (e.g. ``modality="H&E histopathology"``).
@@ -294,6 +464,9 @@ def tile_decision(
     device = _api.default_value("device", device)
     pbar = _api.default_value("pbar", pbar)
 
+    raw_model = model
+    custom_transform = transform is not None
+
     model_name = model if isinstance(model, str) else getattr(model, "name", None)
     if isinstance(model, str):
         model_cls = MODEL_REGISTRY[model]
@@ -327,89 +500,196 @@ def tile_decision(
         questions=questions,
         key_added=key_added,
     )
+    question_names = list(named_questions.keys())
 
-    model.to(device)
-
-    if transform is None:
-        transform = model.get_transform()
-
-    ds = wsi.ds.tile_images(tile_key=tile_key, transform=transform)
-    n_tiles = len(ds)
+    tile_tb = wsi[tile_key]
+    n_tiles = len(tile_tb)
     if n_tiles == 0:
         raise ValueError(f"Cannot run tile_decision on empty tile table '{tile_key}'.")
 
     if tile_mask is not None:
-        mask = np.asarray(tile_mask, dtype=bool)
+        mask: np.ndarray | None = np.asarray(tile_mask, dtype=bool)
         if mask.ndim != 1 or len(mask) != n_tiles:
             raise ValueError(
                 f"tile_mask must be a 1-D boolean sequence of length {n_tiles}, "
                 f"got shape {tuple(mask.shape)}."
             )
         active_idx = np.flatnonzero(mask)
-        run_ds: Any = Subset(ds, active_idx.tolist())
     else:
         mask = None
         active_idx = np.arange(n_tiles, dtype=np.intp)
-        run_ds = ds
 
     n_active = len(active_idx)
+
+    ckpt_ctx = nullcontext(None)
+    if checkpoint is not None:
+        model_fp, unverified = fingerprint_model(raw_model)
+        if custom_transform:
+            unverified.append(
+                "Custom `transform` cannot be verified for changes on resume."
+            )
+        kwargs_fp, kwargs_unverified = _fingerprint_model_kwargs(model_kwargs)
+        unverified.extend(kwargs_unverified)
+        fp = {
+            "tiles": fingerprint_tiles(wsi, tile_key),
+            "tile_mask": _fingerprint_tile_mask(mask),
+            "model": model_fp,
+            "questions": _fingerprint_questions(named_questions),
+            "custom_transform": custom_transform,
+            "model_kwargs": kwargs_fp,
+        }
+        ckpt_ctx = CheckpointManager(
+            checkpoint,
+            task="tile_decision",
+            fingerprint=fp,
+            soft_fingerprint=fingerprint_amp(amp, autocast_dtype),
+            unverified_warnings=unverified,
+            mode=checkpoint_mode,
+            interval=checkpoint_interval,
+        )
+
     combined: dict[str, DecisionResult] = {}
 
-    if n_active > 0:
-        loader_kws = _api.loader_kws(device, num_workers)
-        non_blocking = loader_kws["pin_memory"]
-        dl = DataLoader(run_ds, batch_size=batch_size, shuffle=False, **loader_kws)
-
-        expected_keys = set(named_questions.keys())
-        per_question_batches: dict[str, list[DecisionResult]] = {
-            q_name: [] for q_name in named_questions
-        }
-
-        with default_pbar(disable=not pbar) as progress_bar:
-            task = progress_bar.add_task(
-                f"Running tile decisions with {model_name}", total=n_active
+    with ckpt_ctx as ckpt:
+        if ckpt is not None and ckpt.is_completed:
+            combined = _load_decision_chunks(
+                ckpt.dir / "chunks",
+                list(ckpt.state.get("chunks", [])),
+                question_names,
             )
-            amp_ctx = _api.autocast(device, amp, autocast_dtype)
-            with amp_ctx, torch.inference_mode():
-                for batch in dl:
-                    images = batch["image"]
-                    batch_len = len(images)
-                    if isinstance(images, torch.Tensor):
-                        images = images.to(device, non_blocking=non_blocking)
-                    output = model.decide(images, named_questions, **model_kwargs)
-                    if not isinstance(output, Mapping):
-                        raise TypeError(
-                            "model.decide must return a mapping of question name "
-                            f"to DecisionResult, got {type(output).__name__}."
-                        )
-                    if set(output.keys()) != expected_keys:
-                        raise ValueError(
-                            "model.decide returned unexpected question keys: "
-                            f"expected {sorted(expected_keys)}, "
-                            f"got {sorted(output.keys())}."
-                        )
-                    for q_name, res in output.items():
-                        if not isinstance(res, DecisionResult):
-                            raise TypeError(
-                                f"Expected DecisionResult for question {q_name!r}, "
-                                f"got {type(res).__name__}."
-                            )
-                        if len(res.values) != batch_len:
-                            raise ValueError(
-                                f"DecisionResult for question {q_name!r} has "
-                                f"{len(res.values)} rows for a batch of {batch_len}."
-                            )
-                        per_question_batches[q_name].append(res)
-                    progress_bar.update(task, advance=batch_len)
-            progress_bar.refresh()
+        elif n_active == 0:
+            if ckpt is not None:
+                ckpt.mark_completed({"next_tile_idx": 0, "chunks": [], "chunk_seq": 0})
+        else:
+            start_idx = ckpt.next_tile_idx if ckpt is not None else 0
+            chunk_names: list[str] = (
+                list(ckpt.state.get("chunks", [])) if ckpt is not None else []
+            )
+            chunk_seq = int(ckpt.state.get("chunk_seq", 0)) if ckpt is not None else 0
+            processed = start_idx
 
-        combined = {
-            q_name: DecisionResult.concat(batches)
-            for q_name, batches in per_question_batches.items()
-        }
+            batch_buf: list[Mapping[str, DecisionResult]] = []
+
+            def _flush_chunks() -> None:
+                nonlocal chunk_seq, processed
+                if ckpt is None or not batch_buf:
+                    return
+                chunk_results = {
+                    q_name: DecisionResult.concat([b[q_name] for b in batch_buf])
+                    for q_name in question_names
+                }
+                chunk_len = len(chunk_results[question_names[0]].values)
+                chunk_seq += 1
+                name = _write_decision_chunk(
+                    ckpt.dir / "chunks", chunk_seq, question_names, chunk_results
+                )
+                chunk_names.append(name)
+                batch_buf.clear()
+                processed += chunk_len
+                ckpt.commit(
+                    {
+                        "next_tile_idx": processed,
+                        "chunks": chunk_names,
+                        "chunk_seq": chunk_seq,
+                    }
+                )
+
+            if start_idx < n_active:
+                model.to(device)
+                if transform is None:
+                    transform = model.get_transform()
+                ds = wsi.ds.tile_images(tile_key=tile_key, transform=transform)
+                if len(ds) == 0:
+                    raise ValueError(
+                        f"Cannot run tile_decision on empty tile table '{tile_key}'."
+                    )
+                if mask is None and start_idx == 0:
+                    run_ds: Any = ds
+                else:
+                    run_ds = Subset(ds, active_idx[start_idx:].tolist())
+
+                loader_kws = _api.loader_kws(device, num_workers)
+                non_blocking = loader_kws["pin_memory"]
+                dl = DataLoader(
+                    run_ds, batch_size=batch_size, shuffle=False, **loader_kws
+                )
+
+                expected_keys = set(question_names)
+                sig_ctx = ckpt.guard_signals() if ckpt is not None else nullcontext()
+                with sig_ctx, default_pbar(disable=not pbar) as progress_bar:
+                    task = progress_bar.add_task(
+                        f"Running tile decisions with {model_name}",
+                        total=n_active,
+                        completed=start_idx,
+                    )
+                    amp_ctx = _api.autocast(device, amp, autocast_dtype)
+                    try:
+                        with amp_ctx, torch.inference_mode():
+                            for batch in dl:
+                                images = batch["image"]
+                                batch_len = len(images)
+                                if isinstance(images, torch.Tensor):
+                                    images = images.to(
+                                        device, non_blocking=non_blocking
+                                    )
+                                output = model.decide(
+                                    images, named_questions, **model_kwargs
+                                )
+                                if not isinstance(output, Mapping):
+                                    raise TypeError(
+                                        "model.decide must return a mapping of question name "
+                                        f"to DecisionResult, got {type(output).__name__}."
+                                    )
+                                if set(output.keys()) != expected_keys:
+                                    raise ValueError(
+                                        "model.decide returned unexpected question keys: "
+                                        f"expected {sorted(expected_keys)}, "
+                                        f"got {sorted(output.keys())}."
+                                    )
+                                for q_name in question_names:
+                                    res = output[q_name]
+                                    if not isinstance(res, DecisionResult):
+                                        raise TypeError(
+                                            f"Expected DecisionResult for question {q_name!r}, "
+                                            f"got {type(res).__name__}."
+                                        )
+                                    if len(res.values) != batch_len:
+                                        raise ValueError(
+                                            f"DecisionResult for question {q_name!r} has "
+                                            f"{len(res.values)} rows for a batch of {batch_len}."
+                                        )
+                                batch_buf.append(output)
+                                progress_bar.update(task, advance=batch_len)
+                                if ckpt is not None and (
+                                    ckpt.interrupted_signal is not None
+                                    or ckpt.should_flush()
+                                ):
+                                    _flush_chunks()
+                                    ckpt.raise_if_interrupted()
+                    except KeyboardInterrupt:
+                        _flush_chunks()
+                        raise
+                    progress_bar.refresh()
+
+            if ckpt is not None:
+                _flush_chunks()
+                ckpt.mark_completed(
+                    {
+                        "next_tile_idx": n_active,
+                        "chunks": chunk_names,
+                        "chunk_seq": chunk_seq,
+                    }
+                )
+                combined = _load_decision_chunks(
+                    ckpt.dir / "chunks", chunk_names, question_names
+                )
+            else:
+                combined = {
+                    q_name: DecisionResult.concat([b[q_name] for b in batch_buf])
+                    for q_name in question_names
+                }
 
     # 1. Build summary columns for wsi[tile_key] and probability blocks for AnnData.X
-    tile_tb = wsi[tile_key]
     summary_cols: dict[str, Any] = {}
     prob_blocks: list[np.ndarray] = []
     var_rows: list[dict[str, str]] = []

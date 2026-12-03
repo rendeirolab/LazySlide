@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import shutil
 import tempfile
 import warnings
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import geopandas as gpd
@@ -17,6 +20,18 @@ from wsidata import TileSpec, WSIData
 from wsidata.io import add_shapes
 
 from lazyslide import _api
+from lazyslide._checkpoint import (
+    _DEFAULT_MAX_DIRTY_BYTES,
+    CheckpointManager,
+    COWBlockAccumulator,
+    _atomic_save_npy,
+    _atomic_write_parquet,
+    fingerprint_amp,
+    fingerprint_model,
+    fingerprint_shapes,
+    fingerprint_tiles,
+    resumable_subset,
+)
 from lazyslide._const import Key
 from lazyslide._utils import default_pbar, find_stack_level, warn_deprecated
 from lazyslide.cv import (
@@ -226,10 +241,27 @@ class _CellFeatureStore:
             features[mask] = chunk[selected_pos[mask] - start]
         return features
 
+    def append_file(self, path: str | Path, cell_ids: np.ndarray) -> None:
+        """Register an existing on-disk ``.npy`` feature chunk (mmap-backed)."""
+        cell_ids = np.asarray(cell_ids, dtype=np.int64)
+        if cell_ids.size == 0:
+            return
+        chunk = np.load(path, mmap_mode="r")
+        if self._dtype is None:
+            self._dtype = chunk.dtype
+            self._dim = chunk.shape[1]
+        self._id_chunks.append(cell_ids.copy())
+        self._chunks.append(str(path))
+        self.low_memory = True
+
     def close(self):
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
+
+
+def _atomic_write_geoparquet(path: Path, gdf: gpd.GeoDataFrame) -> None:
+    _atomic_write_parquet(gdf.reset_index(drop=True), path)
 
 
 def semantic(
@@ -256,6 +288,9 @@ def semantic(
     prefetch_factor: int | None = None,
     compile: bool | None = None,
     compile_kws: dict | None = None,
+    checkpoint: str | Path | None = None,
+    checkpoint_interval: float | None = None,
+    checkpoint_mode: Literal["resume", "overwrite"] = "resume",
 ):
     """
     :term:`Semantic segmentation` for the :term:`whole slide image <WSI>`.
@@ -313,6 +348,17 @@ def semantic(
         that do not support it.
     compile_kws : dict, optional
         Keyword arguments passed to :func:`torch.compile`.
+    checkpoint : str or Path, optional
+        Directory path for saving and resuming run progress. When provided,
+        per-tissue progress and spatial probability blocks are flushed
+        periodically to disk so interrupted runs resume automatically.
+    checkpoint_interval : float, optional
+        Minimum interval in seconds between checkpoint flushes. If None, uses
+        ``settings.checkpoint_interval``. Set to ``0`` to flush every batch.
+    checkpoint_mode : {"resume", "overwrite"}, default: "resume"
+        How to handle an existing checkpoint at ``checkpoint``. ``"resume"``
+        validates compatibility and continues from the last committed tile;
+        ``"overwrite"`` discards previous checkpoint artifacts and starts fresh.
 
     Returns
     -------
@@ -320,6 +366,7 @@ def semantic(
         The segmentation results are added to the WSIData object under the specified key.
 
     """
+    raw_model = model
     if isinstance(model, str):
         from lazyslide_models import MODEL_REGISTRY
 
@@ -353,6 +400,10 @@ def semantic(
         compile_kws=compile_kws,
         pbar=pbar,
         class_names=class_names,
+        checkpoint=checkpoint,
+        checkpoint_interval=checkpoint_interval,
+        checkpoint_mode=checkpoint_mode,
+        _raw_model=raw_model,
     )
     shapes = runner.run()
     # Add the segmentation results to the WSIData
@@ -510,6 +561,12 @@ class SemanticSegmentationRunner(Runner):
         prefetch_factor: int | None = None,
         compile: bool | None = None,
         compile_kws: dict | None = None,
+        checkpoint: str | Path | None = None,
+        checkpoint_interval: float | None = None,
+        checkpoint_mode: Literal["resume", "overwrite"] = "resume",
+        _checkpoint_task: str = "seg.semantic",
+        _raw_model: object | None = None,
+        _checkpoint_extra_fp: dict | None = None,
     ):
         if low_memory is not None:
             warn_deprecated(
@@ -519,6 +576,8 @@ class SemanticSegmentationRunner(Runner):
             )
         self.wsi = wsi
         self.model = model
+        self._raw_model = model if _raw_model is None else _raw_model
+        self._custom_transform = transform is not None
         self.tile_key = tile_key
         self.transform = transform or model.get_transform()
         self.mode = mode
@@ -531,12 +590,20 @@ class SemanticSegmentationRunner(Runner):
         self.num_workers = num_workers
         self.prefetch_factor = prefetch_factor
         self.device = _api.default_value("device", device)
-        self.model.to(self.device)
-        self.model = _api.maybe_compile(self.model, compile, compile_kws)
+        self._compile = compile
+        self._compile_kws = compile_kws
+        self._model_prepared = False
         self.amp = _api.default_value("amp", amp)
         self.autocast_dtype = _api.default_value("autocast_dtype", autocast_dtype)
         self.class_names = class_names
         self.pbar = _api.default_value("pbar", pbar)
+        self.checkpoint = checkpoint
+        self.checkpoint_interval = checkpoint_interval
+        self.checkpoint_mode = checkpoint_mode
+        self._checkpoint_task = _checkpoint_task
+        self._checkpoint_extra_fp = dict(_checkpoint_extra_fp or {})
+        if self.checkpoint is None:
+            self._prepare_model()
 
         self.tile_spec = wsi.tile_spec(tile_key)
         tissue_key = self.tile_spec.tissue_name
@@ -571,183 +638,451 @@ class SemanticSegmentationRunner(Runner):
             mode=self.mode,
         )
 
+    def _polygonize_chunks(self, chunk_iter, tissue, minx: float, miny: float):
+        """Convert normalized ``(chunk, (i, i_end, j, j_end))`` slices into dissolved polygons."""
+        seg_objects = []
+        for tile, (i, _i_end, j, _j_end) in chunk_iter:
+            if tile.sum() > 0:
+                m = ProbabilityMap(tile, class_names=self.class_names)
+                df = m.to_polygons(
+                    threshold=self.threshold, ignore_index=self.ignore_index
+                )
+                if len(df) > 0:
+                    df["geometry"] = df["geometry"].translate(xoff=j, yoff=i)
+                    seg_objects.append(df)
+        if len(seg_objects) == 0:
+            return []
+        seg_results = pd.concat(seg_objects, ignore_index=True).reset_index(drop=True)
+        seg_results["geometry"] = (
+            seg_results["geometry"]
+            .scale(xfact=self.downsample, yfact=self.downsample, origin=(0, 0))
+            .translate(xoff=minx, yoff=miny)
+            .buffer(0)
+        )
+        tissue_results = []
+        for class_id, class_group in seg_results.groupby("class"):
+            tol = max(1.0, float(self.buffer_px) * float(self.downsample))
+            buffered = class_group.geometry.buffer(tol)
+            united = buffered.union_all()
+            cleaned = gpd.GeoDataFrame(geometry=[united.buffer(-tol)])
+            cleaned = cleaned.explode(index_parts=False).reset_index(drop=True)
+            cleaned = cleaned[cleaned.intersects(tissue)]
+            cleaned["class"] = class_id
+            if "prob" in class_group:
+                cleaned["prob"] = float(class_group["prob"].max())
+            tissue_results.append(cleaned)
+        return tissue_results
+
+    def _build_checkpoint_manager(self) -> CheckpointManager:
+        assert self.checkpoint is not None
+        model_fp, unverified = fingerprint_model(self._raw_model)
+        if self._custom_transform:
+            unverified.append(
+                "Custom `transform` cannot be verified for changes on resume."
+            )
+        fp = {
+            "tiles": fingerprint_tiles(self.wsi, self.tile_key),
+            "tissues": fingerprint_shapes(self.tissues),
+            "model": model_fp,
+            "mode": self.mode,
+            "sigma_scale": float(self.sigma_scale),
+            "threshold": float(self.threshold),
+            "ignore_index": self.ignore_index,
+            "buffer_px": int(self.buffer_px),
+            "chunk_size": int(self.chunk_size),
+            "class_names": self.class_names,
+            "custom_transform": self._custom_transform,
+            **self._checkpoint_extra_fp,
+        }
+        return CheckpointManager(
+            self.checkpoint,
+            task=self._checkpoint_task,
+            fingerprint=fp,
+            soft_fingerprint=fingerprint_amp(self.amp, self.autocast_dtype),
+            unverified_warnings=unverified,
+            mode=self.checkpoint_mode,
+            interval=self.checkpoint_interval,
+        )
+
+    def _prepare_model(self) -> None:
+        if not self._model_prepared:
+            self.model.to(self.device)
+            self.model = _api.maybe_compile(
+                self.model, self._compile, self._compile_kws
+            )
+            self._model_prepared = True
+
     def run(self) -> gpd.GeoDataFrame:
         import torch
         from torch.utils.data import DataLoader
 
-        # For each tissue, we will run the segmentation
-        results = []
-        with default_pbar(disable=not self.pbar) as progress_bar:
-            amp_ctx = _api.autocast(self.device, self.amp, self.autocast_dtype)
-            loader_kws = _api.loader_kws(
-                self.device, self.num_workers, self.prefetch_factor
+        ckpt_ctx = (
+            self._build_checkpoint_manager()
+            if self.checkpoint is not None
+            else nullcontext(None)
+        )
+
+        with ckpt_ctx as ckpt:
+            if ckpt is not None and ckpt.is_completed:
+                tissue_files = list(ckpt.state.get("tissue_files", []))
+                if not tissue_files:
+                    return gpd.GeoDataFrame(columns=["geometry"])
+                frames = [
+                    gpd.read_parquet(ckpt.dir / "tissues" / f) for f in tissue_files
+                ]
+                return gpd.GeoDataFrame(
+                    pd.concat(frames, ignore_index=True)
+                ).reset_index(drop=True)
+
+            self._prepare_model()
+            results = []
+            saved_tissue_idx = (
+                int(ckpt.state.get("tissue_idx", 0)) if ckpt is not None else 0
             )
-            non_blocking = loader_kws["pin_memory"]
-            importance = self.importance_map.numpy()
-            with amp_ctx, torch.inference_mode():
-                for _, row in self.tissues.iterrows():
-                    tid = row["tissue_id"]
-                    tissue = row["geometry"]
-                    minx, miny, maxx, maxy = tissue.bounds
-                    height, width = maxy - miny, maxx - minx
-                    # map the tissue bounds to the tile mpp
-                    height, width = (
-                        int(height / self.downsample),
-                        int(width / self.downsample),
-                    )
+            tissue_files: list[str] = (
+                list(ckpt.state.get("tissue_files", [])) if ckpt is not None else []
+            )
+            sig_ctx = ckpt.guard_signals() if ckpt is not None else nullcontext()
 
-                    # Create masks for 1) the output probabilities, 2) the count map
-                    prob_mask = None
-                    # keep types consistent (numpy) to avoid subtle torch/numpy mixing issues
-                    count_mask = np.zeros((height, width), dtype=np.float32)
-
-                    # Get tiles within the tissue bounds
-                    if self.has_tissue:
-                        current_tiles = self.wsi[self.tile_key][
-                            self.wsi[self.tile_key]["tissue_id"] == tid
-                        ]
-                    else:
-                        current_tiles = self.wsi[self.tile_key]
-
-                    if len(current_tiles) > 0:
-                        ds = TileDataset(
-                            wsi=self.wsi,
-                            tiles=current_tiles,
-                            tile_spec=self.tile_spec,
-                            transform=self.transform,
-                        )
-                        dl = DataLoader(ds, batch_size=self.batch_size, **loader_kws)
-
-                        task = progress_bar.add_task(
-                            f"Processing tissue {tid}", total=len(ds)
+            with sig_ctx, default_pbar(disable=not self.pbar) as progress_bar:
+                amp_ctx = _api.autocast(self.device, self.amp, self.autocast_dtype)
+                loader_kws = _api.loader_kws(
+                    self.device, self.num_workers, self.prefetch_factor
+                )
+                non_blocking = loader_kws["pin_memory"]
+                importance = self.importance_map.numpy()
+                with amp_ctx, torch.inference_mode():
+                    for tissue_idx, (_, row) in enumerate(self.tissues.iterrows()):
+                        if ckpt is not None and tissue_idx < saved_tissue_idx:
+                            continue
+                        tid = row["tissue_id"]
+                        tissue = row["geometry"]
+                        minx, miny, maxx, maxy = tissue.bounds
+                        height, width = maxy - miny, maxx - minx
+                        # map the tissue bounds to the tile mpp
+                        height, width = (
+                            int(height / self.downsample),
+                            int(width / self.downsample),
                         )
 
-                        for chunk in dl:
-                            images = chunk["image"]
-                            xs, ys = np.asarray(chunk["x"]), np.asarray(chunk["y"])
-                            images = images.to(self.device, non_blocking=non_blocking)
-                            output = self.model.segment(images)
+                        # Get tiles within the tissue bounds
+                        if self.has_tissue:
+                            current_tiles = self.wsi[self.tile_key][
+                                self.wsi[self.tile_key]["tissue_id"] == tid
+                            ]
+                        else:
+                            current_tiles = self.wsi[self.tile_key]
 
-                            probability_map = output.probability_map
-                            if probability_map is None:
-                                raise ValueError(
-                                    "Semantic segmentation requires probability_map "
-                                    "but the model returned None. "
-                                    "This model may only support instance segmentation."
-                                )
+                        start_tile_idx = (
+                            int(ckpt.state.get("next_tile_idx", 0))
+                            if (ckpt is not None and tissue_idx == saved_tissue_idx)
+                            else 0
+                        )
 
-                            if isinstance(probability_map, torch.Tensor):
-                                # Update the out tensor with the importance map
-                                probability_map = (
-                                    probability_map
-                                    * self.importance_map.to(probability_map.device)
-                                )
-                                # Get output back to cpu
-                                probability_map = probability_map.detach().cpu().numpy()
-                            elif isinstance(probability_map, np.ndarray):
-                                probability_map *= importance
-                            else:
-                                raise TypeError(
-                                    f"Probability map type {type(probability_map)} is not supported"
-                                )
-
-                            # Calculate the position of the tile in the tissue bounds
-                            for i in range(len(xs)):
-                                # Update the probability mask
-                                if prob_mask is None:
-                                    # Initialize the probability mask with the shape of the output
-                                    prob_mask = _initialize_merging_prob_masks(
-                                        probability_map[i], height, width
-                                    )
-                                pos_x = int((xs[i] - minx) / self.downsample)
-                                pos_y = int((ys[i] - miny) / self.downsample)
-                                slice_y = slice(
-                                    pos_y,
-                                    np.clip(
-                                        pos_y + self.tile_spec.height,
-                                        a_max=height,
-                                        a_min=None,
-                                    ),
-                                )
-                                slice_x = slice(
-                                    pos_x,
-                                    np.clip(
-                                        pos_x + self.tile_spec.width,
-                                        a_max=width,
-                                        a_min=None,
-                                    ),
-                                )
-                                # Clip out if it exceeds the mask boundaries
-                                h = slice_y.stop - slice_y.start
-                                w = slice_x.stop - slice_x.start
-                                prob_mask[:, slice_y, slice_x] += probability_map[i][
-                                    :, :h, :w
-                                ]
-                                # Sum the weights too, so the blend is a weighted mean
-                                count_mask[slice_y, slice_x] += importance[:h, :w]
-                            progress_bar.update(task, advance=len(images))
-                            progress_bar.refresh()
-                    # Skip if no tiles were processed
-                    if prob_mask is None:
-                        continue
-                    # Normalize by the weight sum; pixels no tile covers stay 0
-                    np.divide(
-                        prob_mask, count_mask, out=prob_mask, where=count_mask > 0
-                    )
-                    # Chunk the probability mask into PATCHES to avoid large memory allocation
-                    np_mask = prob_mask
-                    seg_objects = []
-
-                    for tile, (i, i_end, j, j_end) in self.tiler(
-                        np_mask, tile_size=self.chunk_size
-                    ):
-                        if tile.sum() > 0:
-                            # TODO: There could be other output types,
-                            #       e.g. multiclass/multilabel mask
-                            m = ProbabilityMap(tile, class_names=self.class_names)
-                            df = m.to_polygons(
-                                threshold=self.threshold, ignore_index=self.ignore_index
+                        if ckpt is not None:
+                            acc: COWBlockAccumulator | None = None
+                            saved_nc = (
+                                ckpt.state.get("n_channels")
+                                if tissue_idx == saved_tissue_idx
+                                else None
                             )
-                            if len(df) > 0:
-                                df["geometry"] = df["geometry"].translate(
-                                    xoff=j,
-                                    yoff=i,
+                            if saved_nc is not None and start_tile_idx > 0:
+                                acc = COWBlockAccumulator(
+                                    ckpt.dir / "blocks",
+                                    (height, width),
+                                    int(saved_nc),
+                                    channels_last=False,
+                                    block_size=self.chunk_size,
+                                    active_blocks=ckpt.state.get("blocks"),
                                 )
-                                seg_objects.append(df)
-                    # Concatenate the results for this tissue
-                    if len(seg_objects) == 0:
-                        continue
-                    seg_results = pd.concat(seg_objects, ignore_index=True).reset_index(
-                        drop=True
-                    )
-                    # Move the polygons to the global coordinate
-                    seg_results["geometry"] = (
-                        seg_results["geometry"]
-                        .scale(
-                            xfact=self.downsample, yfact=self.downsample, origin=(0, 0)
+                            processed = start_tile_idx
+
+                            def _flush_tissue_acc(_acc=None, _tidx=tissue_idx, _proc=0):
+                                if _acc is None:
+                                    return
+                                next_seq = int(ckpt.state.get("block_seq", 0)) + 1
+                                new_active, superseded = _acc.flush_dirty(next_seq)
+                                ckpt.commit(
+                                    {
+                                        "tissue_idx": _tidx,
+                                        "next_tile_idx": _proc,
+                                        "blocks": new_active,
+                                        "block_seq": next_seq,
+                                        "n_channels": _acc.n_channels,
+                                        "tissue_files": tissue_files,
+                                    }
+                                )
+                                _acc.commit_dirty(new_active, superseded)
+
+                            if len(current_tiles) > 0:
+                                ds = TileDataset(
+                                    wsi=self.wsi,
+                                    tiles=current_tiles,
+                                    tile_spec=self.tile_spec,
+                                    transform=self.transform,
+                                )
+                                n_cur = len(ds)
+                                run_ds = (
+                                    resumable_subset(ds, start_tile_idx)
+                                    if start_tile_idx < n_cur
+                                    else None
+                                )
+                                dl = (
+                                    DataLoader(
+                                        run_ds,
+                                        batch_size=self.batch_size,
+                                        shuffle=False,
+                                        **loader_kws,
+                                    )
+                                    if run_ds is not None
+                                    else []
+                                )
+                                task = progress_bar.add_task(
+                                    f"Processing tissue {tid}",
+                                    total=n_cur,
+                                    completed=start_tile_idx,
+                                )
+                                mutating_batch = False
+                                try:
+                                    for chunk in dl:
+                                        images = chunk["image"]
+                                        xs, ys = (
+                                            np.asarray(chunk["x"]),
+                                            np.asarray(chunk["y"]),
+                                        )
+                                        images = images.to(
+                                            self.device, non_blocking=non_blocking
+                                        )
+                                        output = self.model.segment(images)
+                                        probability_map = output.probability_map
+                                        if probability_map is None:
+                                            raise ValueError(
+                                                "Semantic segmentation requires probability_map "
+                                                "but the model returned None. "
+                                                "This model may only support instance segmentation."
+                                            )
+                                        if isinstance(probability_map, torch.Tensor):
+                                            probability_map = (
+                                                probability_map
+                                                * self.importance_map.to(
+                                                    probability_map.device
+                                                )
+                                            )
+                                            probability_map = (
+                                                probability_map.detach()
+                                                .float()
+                                                .cpu()
+                                                .numpy()
+                                            )
+                                        elif isinstance(probability_map, np.ndarray):
+                                            probability_map = (
+                                                probability_map * importance
+                                            )
+                                        else:
+                                            raise TypeError(
+                                                f"Probability map type {type(probability_map)} is not supported"
+                                            )
+                                        mutating_batch = True
+                                        for i in range(len(xs)):
+                                            if acc is None:
+                                                if probability_map[i].ndim != 3:
+                                                    raise ValueError(
+                                                        f"Unsupported shape for probability mask: {probability_map[i].shape}"
+                                                    )
+                                                acc = COWBlockAccumulator(
+                                                    ckpt.dir / "blocks",
+                                                    (height, width),
+                                                    int(probability_map[i].shape[0]),
+                                                    channels_last=False,
+                                                    block_size=self.chunk_size,
+                                                    active_blocks=ckpt.state.get(
+                                                        "blocks"
+                                                    ),
+                                                )
+                                            pos_x = int(
+                                                (xs[i] - minx) / self.downsample
+                                            )
+                                            pos_y = int(
+                                                (ys[i] - miny) / self.downsample
+                                            )
+                                            acc.add_tile(
+                                                pos_y,
+                                                pos_x,
+                                                probability_map[i],
+                                                importance,
+                                            )
+                                        processed += len(images)
+                                        mutating_batch = False
+                                        progress_bar.update(task, advance=len(images))
+                                        progress_bar.refresh()
+                                        if (
+                                            ckpt.interrupted_signal is not None
+                                            or (
+                                                acc is not None
+                                                and acc.needs_memory_flush()
+                                            )
+                                            or ckpt.should_flush()
+                                        ):
+                                            _flush_tissue_acc(
+                                                acc, tissue_idx, processed
+                                            )
+                                            ckpt.raise_if_interrupted()
+                                except KeyboardInterrupt:
+                                    if not mutating_batch:
+                                        _flush_tissue_acc(acc, tissue_idx, processed)
+                                    raise
+
+                            if acc is not None:
+                                if acc.has_dirty() or processed != ckpt.next_tile_idx:
+                                    _flush_tissue_acc(acc, tissue_idx, processed)
+                                tissue_results = self._polygonize_chunks(
+                                    acc.iter_normalized_blocks(), tissue, minx, miny
+                                )
+                                if tissue_results:
+                                    tissue_gdf = gpd.GeoDataFrame(
+                                        pd.concat(tissue_results, ignore_index=True)
+                                    ).reset_index(drop=True)
+                                    fname = f"tissue_{tissue_idx:06d}.parquet"
+                                    _atomic_write_geoparquet(
+                                        ckpt.dir / "tissues" / fname, tissue_gdf
+                                    )
+                                    tissue_files.append(fname)
+                            # Advance past this tissue and clean up its temporary blocks
+                            ckpt.commit(
+                                {
+                                    "tissue_idx": tissue_idx + 1,
+                                    "next_tile_idx": 0,
+                                    "blocks": {},
+                                    "block_seq": 0,
+                                    "n_channels": None,
+                                    "tissue_files": tissue_files,
+                                }
+                            )
+                            shutil.rmtree(ckpt.dir / "blocks", ignore_errors=True)
+                            continue
+
+                        # Non-checkpoint path
+                        prob_mask = None
+                        count_mask = np.zeros((height, width), dtype=np.float32)
+
+                        if len(current_tiles) > 0:
+                            ds = TileDataset(
+                                wsi=self.wsi,
+                                tiles=current_tiles,
+                                tile_spec=self.tile_spec,
+                                transform=self.transform,
+                            )
+                            dl = DataLoader(
+                                ds, batch_size=self.batch_size, **loader_kws
+                            )
+
+                            task = progress_bar.add_task(
+                                f"Processing tissue {tid}", total=len(ds)
+                            )
+
+                            for chunk in dl:
+                                images = chunk["image"]
+                                xs, ys = np.asarray(chunk["x"]), np.asarray(chunk["y"])
+                                images = images.to(
+                                    self.device, non_blocking=non_blocking
+                                )
+                                output = self.model.segment(images)
+
+                                probability_map = output.probability_map
+                                if probability_map is None:
+                                    raise ValueError(
+                                        "Semantic segmentation requires probability_map "
+                                        "but the model returned None. "
+                                        "This model may only support instance segmentation."
+                                    )
+
+                                if isinstance(probability_map, torch.Tensor):
+                                    # Update the out tensor with the importance map
+                                    probability_map = (
+                                        probability_map
+                                        * self.importance_map.to(probability_map.device)
+                                    )
+                                    # Get output back to cpu
+                                    probability_map = (
+                                        probability_map.detach().cpu().numpy()
+                                    )
+                                elif isinstance(probability_map, np.ndarray):
+                                    probability_map *= importance
+                                else:
+                                    raise TypeError(
+                                        f"Probability map type {type(probability_map)} is not supported"
+                                    )
+
+                                # Calculate the position of the tile in the tissue bounds
+                                for i in range(len(xs)):
+                                    # Update the probability mask
+                                    if prob_mask is None:
+                                        # Initialize the probability mask with the shape of the output
+                                        prob_mask = _initialize_merging_prob_masks(
+                                            probability_map[i], height, width
+                                        )
+                                    pos_x = int((xs[i] - minx) / self.downsample)
+                                    pos_y = int((ys[i] - miny) / self.downsample)
+                                    slice_y = slice(
+                                        pos_y,
+                                        np.clip(
+                                            pos_y + self.tile_spec.height,
+                                            a_max=height,
+                                            a_min=None,
+                                        ),
+                                    )
+                                    slice_x = slice(
+                                        pos_x,
+                                        np.clip(
+                                            pos_x + self.tile_spec.width,
+                                            a_max=width,
+                                            a_min=None,
+                                        ),
+                                    )
+                                    # Clip out if it exceeds the mask boundaries
+                                    h = slice_y.stop - slice_y.start
+                                    w = slice_x.stop - slice_x.start
+                                    prob_mask[:, slice_y, slice_x] += probability_map[
+                                        i
+                                    ][:, :h, :w]
+                                    # Sum the weights too, so the blend is a weighted mean
+                                    count_mask[slice_y, slice_x] += importance[:h, :w]
+                                progress_bar.update(task, advance=len(images))
+                                progress_bar.refresh()
+                        # Skip if no tiles were processed
+                        if prob_mask is None:
+                            continue
+                        # Normalize by the weight sum; pixels no tile covers stay 0
+                        np.divide(
+                            prob_mask, count_mask, out=prob_mask, where=count_mask > 0
                         )
-                        .translate(xoff=minx, yoff=miny)
-                        .buffer(0)
-                    )
-                    for class_id, class_group in seg_results.groupby("class"):
-                        # Robust per-class dissolve to remove chunk seams:
-                        # buffer -> union -> unbuffer, with tolerance in base-pixel units
-                        tol = max(1.0, float(self.buffer_px) * float(self.downsample))
-                        buffered = class_group.geometry.buffer(tol)
-                        united = buffered.union_all()
-                        cleaned = gpd.GeoDataFrame(geometry=[united.buffer(-tol)])
-                        # Explode multi-geometries back to rows
-                        cleaned = cleaned.explode(index_parts=False).reset_index(
-                            drop=True
+                        results.extend(
+                            self._polygonize_chunks(
+                                self.tiler(prob_mask, tile_size=self.chunk_size),
+                                tissue,
+                                minx,
+                                miny,
+                            )
                         )
-                        # Filter out polygons that are outside the tissue bounds
-                        cleaned = cleaned[cleaned.intersects(tissue)]
-                        cleaned["class"] = class_id
-                        if "prob" in class_group:
-                            # Use the max class confidence as representative for merged parts
-                            cleaned["prob"] = float(class_group["prob"].max())
-                        results.append(cleaned)
-            progress_bar.refresh()
+                progress_bar.refresh()
+
+            if ckpt is not None:
+                ckpt.mark_completed(
+                    {
+                        "tissue_idx": len(self.tissues),
+                        "next_tile_idx": 0,
+                        "tissue_files": tissue_files,
+                    }
+                )
+                if not tissue_files:
+                    return gpd.GeoDataFrame(columns=["geometry"])
+                frames = [
+                    gpd.read_parquet(ckpt.dir / "tissues" / f) for f in tissue_files
+                ]
+                return gpd.GeoDataFrame(
+                    pd.concat(frames, ignore_index=True)
+                ).reset_index(drop=True)
+
         # Concatenate all results into a single GeoDataFrame
         if len(results) == 0:
             return gpd.GeoDataFrame(columns=["geometry"])
@@ -780,9 +1115,16 @@ class CellSegmentationRunner(Runner):
         prefetch_factor: int | None = None,
         compile: bool | None = None,
         compile_kws: dict | None = None,
+        checkpoint: str | Path | None = None,
+        checkpoint_interval: float | None = None,
+        checkpoint_mode: Literal["resume", "overwrite"] = "resume",
+        _raw_model: object | None = None,
+        _checkpoint_extra_fp: dict | None = None,
     ):
         self.wsi = wsi
         self.model = model
+        self._raw_model = model if _raw_model is None else _raw_model
+        self._custom_transform = transform is not None
         self.tile_key = tile_key
         self.transform = transform or model.get_transform()
         self.size_filter = size_filter
@@ -791,14 +1133,21 @@ class CellSegmentationRunner(Runner):
         self.num_workers = num_workers
         self.prefetch_factor = prefetch_factor
         self.device = _api.default_value("device", device)
-        self.model.to(self.device)
-        self.model = _api.maybe_compile(self.model, compile, compile_kws)
+        self._compile = compile
+        self._compile_kws = compile_kws
+        self._model_prepared = False
         self.amp = _api.default_value("amp", amp)
         self.autocast_dtype = _api.default_value("autocast_dtype", autocast_dtype)
         self.class_names = class_names
         self.pbar = _api.default_value("pbar", pbar)
         self.extract_features = extract_features
         self.low_memory = low_memory
+        self.checkpoint = checkpoint
+        self.checkpoint_interval = checkpoint_interval
+        self.checkpoint_mode = checkpoint_mode
+        self._checkpoint_extra_fp = dict(_checkpoint_extra_fp or {})
+        if self.checkpoint is None:
+            self._prepare_model()
         if postprocess_workers < 0:
             raise ValueError("postprocess_workers must be non-negative")
         self.postprocess_workers = postprocess_workers
@@ -935,32 +1284,151 @@ class CellSegmentationRunner(Runner):
             batch_features = np.concatenate(feature_chunks, axis=0)
         return [(batch_frame, batch_features)]
 
+    def _build_checkpoint_manager(self, tissues: gpd.GeoDataFrame) -> CheckpointManager:
+        assert self.checkpoint is not None
+        model_fp, unverified = fingerprint_model(
+            self._raw_model, extra=self._checkpoint_extra_fp or None
+        )
+        if self._custom_transform:
+            unverified.append(
+                "Custom `transform` cannot be verified for changes on resume."
+            )
+        fp = {
+            "tiles": fingerprint_tiles(self.wsi, self.tile_key),
+            "tissues": fingerprint_shapes(tissues),
+            "model": model_fp,
+            "size_filter": bool(self.size_filter),
+            "nucleus_size": list(self.nucleus_size),
+            "extract_features": bool(self.extract_features),
+            "overlap_ownership": bool(self.overlap_ownership),
+            "class_names": self.class_names,
+            "custom_transform": self._custom_transform,
+        }
+        return CheckpointManager(
+            self.checkpoint,
+            task="seg.cells",
+            fingerprint=fp,
+            soft_fingerprint=fingerprint_amp(self.amp, self.autocast_dtype),
+            unverified_warnings=unverified,
+            mode=self.checkpoint_mode,
+            interval=self.checkpoint_interval,
+        )
+
+    def _prepare_model(self) -> None:
+        if not self._model_prepared:
+            self.model.to(self.device)
+            self.model = _api.maybe_compile(
+                self.model, self._compile, self._compile_kws
+            )
+            self._model_prepared = True
+
     def run(
         self,
+    ) -> gpd.GeoDataFrame | tuple[gpd.GeoDataFrame, np.ndarray, np.ndarray]:
+        tissue_key = self.tile_spec.tissue_name
+        tissues = self.wsi[tissue_key]
+
+        ckpt_ctx = (
+            self._build_checkpoint_manager(tissues)
+            if self.checkpoint is not None
+            else nullcontext(None)
+        )
+
+        with ckpt_ctx as ckpt:
+            empty = gpd.GeoDataFrame(columns=["geometry", "cell_id"])
+            if ckpt is not None and ckpt.is_completed:
+                final_cells_path = ckpt.dir / "final_cells.parquet"
+                if not final_cells_path.exists():
+                    if self.extract_features:
+                        return empty, np.empty((0, 0)), np.empty((0,), dtype=np.int64)
+                    return empty
+                cells = gpd.read_parquet(final_cells_path)
+                if self.extract_features:
+                    feat_path = ckpt.dir / "final_features.npy"
+                    ids_path = ckpt.dir / "final_ids.npy"
+                    if feat_path.exists() and ids_path.exists():
+                        return (
+                            cells,
+                            np.load(feat_path),
+                            np.load(ids_path).astype(np.int64, copy=False),
+                        )
+                    return (
+                        cells,
+                        np.empty((len(cells), 0)),
+                        cells["cell_id"].to_numpy(dtype=np.int64),
+                    )
+                return cells
+
+            # Feature chunks track the same globally unique cell_id assigned to
+            # polygon rows. In low-memory mode without checkpointing, chunks are
+            # backed by an on-disk temp dir; with checkpointing, chunks already
+            # live in ckpt.dir/chunks and are attached via append_file().
+            feature_store = _CellFeatureStore(
+                low_memory=self.extract_features and self.low_memory and ckpt is None
+            )
+            try:
+                return self._run_uncompleted(ckpt, tissues, empty, feature_store)
+            finally:
+                feature_store.close()
+
+    def _run_uncompleted(
+        self,
+        ckpt: CheckpointManager | None,
+        tissues: gpd.GeoDataFrame,
+        empty: gpd.GeoDataFrame,
+        feature_store: _CellFeatureStore,
     ) -> gpd.GeoDataFrame | tuple[gpd.GeoDataFrame, np.ndarray, np.ndarray]:
         import torch
         from torch.utils.data import DataLoader
 
-        # Feature chunks track the same globally unique cell_id assigned to
-        # polygon rows. In low-memory mode, chunks are backed by on-disk mmap.
-        feature_store = _CellFeatureStore(
-            low_memory=self.extract_features and self.low_memory
+        start_idx = ckpt.next_tile_idx if ckpt is not None else 0
+        global_cell_idx = (
+            int(ckpt.state.get("next_cell_id", 0)) if ckpt is not None else 0
         )
-        global_cell_idx = 0
+        chunk_records: list[dict] = (
+            list(ckpt.state.get("chunks", [])) if ckpt is not None else []
+        )
+        chunk_seq = int(ckpt.state.get("chunk_seq", 0)) if ckpt is not None else 0
+        class_names = self.class_names
+        if ckpt is not None and class_names is None and ckpt.meta.get("class_names"):
+            class_names = {int(k): v for k, v in ckpt.meta["class_names"].items()}
 
-        with default_pbar(disable=not self.pbar) as progress_bar:
+        collected_tiles = start_idx
+        buf_results: list[gpd.GeoDataFrame] = []
+        buf_features: list[np.ndarray] = []
+        buf_cell_ids: list[np.ndarray] = []
+        buf_feature_bytes = 0
+
+        tile_dataset = self.wsi.ds.tile_images(
+            tile_key=self.tile_key, transform=self.transform
+        )
+        n_tiles = len(tile_dataset)
+        if start_idx < n_tiles:
+            self._prepare_model()
+
+        sig_ctx = ckpt.guard_signals() if ckpt is not None else nullcontext()
+        with sig_ctx, default_pbar(disable=not self.pbar) as progress_bar:
             amp_ctx = _api.autocast(self.device, self.amp, self.autocast_dtype)
             with amp_ctx, torch.inference_mode():
-                tile_dataset = self.wsi.ds.tile_images(
-                    tile_key=self.tile_key, transform=self.transform
+                run_dataset = (
+                    resumable_subset(tile_dataset, start_idx)
+                    if start_idx < n_tiles
+                    else None
                 )
 
                 loader_kws = _api.loader_kws(
                     self.device, self.num_workers, self.prefetch_factor
                 )
                 pin_memory = loader_kws["pin_memory"]
-                tile_loader = DataLoader(
-                    tile_dataset, batch_size=self.batch_size, **loader_kws
+                tile_loader = (
+                    DataLoader(
+                        run_dataset,
+                        batch_size=self.batch_size,
+                        shuffle=False,
+                        **loader_kws,
+                    )
+                    if run_dataset is not None
+                    else []
                 )
 
                 results = []
@@ -976,19 +1444,24 @@ class CellSegmentationRunner(Runner):
                     .boundary
                 )
                 prepare(tile_box)
-                tissue_key = self.tile_spec.tissue_name
-                tissues = self.wsi[tissue_key]
                 # Tissue shapes may be user-supplied (e.g. loaded annotations), so
                 # repair invalid rings before the union — GEOS raises on them.
                 tissue = repair_invalid_geometry(tissues.geometry).union_all()
                 prepare(tissue)
 
                 task = progress_bar.add_task(
-                    "Processing tiles", total=len(tile_dataset)
+                    "Processing tiles", total=n_tiles, completed=start_idx
                 )
 
-                def collect(batch_results):
-                    nonlocal global_cell_idx
+                mutating_collect = False
+
+                def collect(batch_results, batch_n: int):
+                    nonlocal \
+                        global_cell_idx, \
+                        collected_tiles, \
+                        buf_feature_bytes, \
+                        mutating_collect
+                    mutating_collect = True
                     for df, features in batch_results:
                         n = len(df)
                         cell_ids = np.arange(
@@ -997,9 +1470,69 @@ class CellSegmentationRunner(Runner):
                         global_cell_idx += n
                         df = df.copy()
                         df["cell_id"] = cell_ids
-                        if features is not None:
-                            feature_store.append(features, cell_ids)
-                        results.append(df)
+                        if ckpt is not None:
+                            buf_results.append(df)
+                            if features is not None:
+                                buf_features.append(features)
+                                buf_cell_ids.append(cell_ids)
+                                buf_feature_bytes += features.nbytes
+                        else:
+                            if features is not None:
+                                feature_store.append(features, cell_ids)
+                            results.append(df)
+                    collected_tiles += batch_n
+                    mutating_collect = False
+
+                def _flush_cell_chunks():
+                    nonlocal chunk_seq, buf_feature_bytes
+                    if ckpt is None:
+                        return
+                    if buf_results:
+                        chunk_seq += 1
+                        chunks_dir = ckpt.dir / "chunks"
+                        cells_name = f"cells_{chunk_seq:06d}.parquet"
+                        chunk_gdf = gpd.GeoDataFrame(
+                            pd.concat(buf_results, ignore_index=True)
+                        )
+                        _atomic_write_geoparquet(chunks_dir / cells_name, chunk_gdf)
+                        feat_name = None
+                        ids_name = None
+                        if buf_features:
+                            feat_name = f"feat_{chunk_seq:06d}.npy"
+                            ids_name = f"ids_{chunk_seq:06d}.npy"
+                            _atomic_save_npy(
+                                chunks_dir / feat_name,
+                                np.concatenate(buf_features, axis=0),
+                            )
+                            _atomic_save_npy(
+                                chunks_dir / ids_name,
+                                np.concatenate(buf_cell_ids, axis=0),
+                            )
+                        chunk_records.append(
+                            {
+                                "cells": cells_name,
+                                "features": feat_name,
+                                "cell_ids": ids_name,
+                            }
+                        )
+                        buf_results.clear()
+                        buf_features.clear()
+                        buf_cell_ids.clear()
+                        buf_feature_bytes = 0
+                    meta = {}
+                    if isinstance(class_names, Mapping):
+                        meta["class_names"] = {
+                            str(k): v for k, v in class_names.items()
+                        }
+                    ckpt.commit(
+                        {
+                            "next_tile_idx": collected_tiles,
+                            "next_cell_id": global_cell_idx,
+                            "chunks": chunk_records,
+                            "chunk_seq": chunk_seq,
+                            "meta": meta,
+                        }
+                    )
 
                 executor = (
                     ThreadPoolExecutor(
@@ -1009,11 +1542,20 @@ class CellSegmentationRunner(Runner):
                     if self.postprocess_workers
                     else None
                 )
-                pending = deque()
+                pending: deque = deque()
                 max_pending = max(1, self.postprocess_workers * 2)
+
+                def _drain_pending():
+                    while pending:
+                        fut, bsz = pending[0]
+                        res = fut.result()
+                        collect(res, bsz)
+                        pending.popleft()
+
                 try:
                     for chunk in tile_loader:
                         images = chunk["image"]
+                        bsz = len(images)
                         xs, ys = np.asarray(chunk["x"]), np.asarray(chunk["y"])
                         images = images.to(self.device, non_blocking=pin_memory)
                         output = self.model.segment(images)
@@ -1028,8 +1570,8 @@ class CellSegmentationRunner(Runner):
                         probability_map = output.probability_map
                         patch_token_map = output.patch_token_map
 
-                        if self.class_names is None and output.classes is not None:
-                            self.class_names = {
+                        if class_names is None and output.classes is not None:
+                            class_names = {
                                 i: name for i, name in enumerate(output.classes)
                             }
 
@@ -1064,28 +1606,65 @@ class CellSegmentationRunner(Runner):
                             ys,
                             tile_box,
                             tissue,
-                            self.class_names,
+                            class_names,
                         )
                         if executor is None:
-                            collect(self._postprocess_batch(*args))
+                            collect(self._postprocess_batch(*args), bsz)
                         else:
                             pending.append(
-                                executor.submit(self._postprocess_batch, *args)
+                                (
+                                    executor.submit(self._postprocess_batch, *args),
+                                    bsz,
+                                )
                             )
                             if len(pending) >= max_pending:
-                                collect(pending.popleft().result())
-                        progress_bar.update(task, advance=len(images))
+                                fut, done_bsz = pending[0]
+                                res = fut.result()
+                                collect(res, done_bsz)
+                                pending.popleft()
+                        progress_bar.update(task, advance=bsz)
 
-                    while pending:
-                        collect(pending.popleft().result())
+                        if ckpt is not None and (
+                            ckpt.interrupted_signal is not None
+                            or (
+                                self.low_memory
+                                and buf_feature_bytes >= _DEFAULT_MAX_DIRTY_BYTES
+                            )
+                            or ckpt.should_flush()
+                        ):
+                            _drain_pending()
+                            _flush_cell_chunks()
+                            ckpt.raise_if_interrupted()
+
+                    _drain_pending()
+                    if ckpt is not None:
+                        _flush_cell_chunks()
+                except KeyboardInterrupt:
+                    if not mutating_collect:
+                        _drain_pending()
+                        if ckpt is not None:
+                            _flush_cell_chunks()
+                    raise
                 finally:
                     if executor is not None:
                         executor.shutdown(wait=True, cancel_futures=True)
             progress_bar.refresh()
+
+        if ckpt is not None:
+            chunks_dir = ckpt.dir / "chunks"
+            results = [
+                gpd.read_parquet(chunks_dir / rec["cells"]) for rec in chunk_records
+            ]
+            if self.extract_features:
+                for rec in chunk_records:
+                    if rec["features"] is not None and rec["cell_ids"] is not None:
+                        ids = np.load(chunks_dir / rec["cell_ids"])
+                        feature_store.append_file(chunks_dir / rec["features"], ids)
+
         # If no results
-        empty = gpd.GeoDataFrame(columns=["geometry", "cell_id"])
         if len(results) == 0:
-            feature_store.close()
+            if ckpt is not None:
+                ckpt.mark_completed({"next_tile_idx": n_tiles})
             if self.extract_features:
                 return empty, np.empty((0, 0)), np.empty((0,), dtype=np.int64)
             return empty
@@ -1095,7 +1674,8 @@ class CellSegmentationRunner(Runner):
         )
         # If all results are empty dataframe
         if len(cells) == 0:
-            feature_store.close()
+            if ckpt is not None:
+                ckpt.mark_completed({"next_tile_idx": n_tiles})
             if self.extract_features:
                 return empty, np.empty((0, 0)), np.empty((0,), dtype=np.int64)
             return empty
@@ -1106,7 +1686,9 @@ class CellSegmentationRunner(Runner):
 
         if self.extract_features:
             if len(feature_store) == 0:
-                feature_store.close()
+                if ckpt is not None:
+                    _atomic_write_geoparquet(ckpt.dir / "final_cells.parquet", cells)
+                    ckpt.mark_completed({"next_tile_idx": n_tiles})
                 # extract_features=True but model never returned patch_token_map.
                 return (
                     cells,
@@ -1115,11 +1697,17 @@ class CellSegmentationRunner(Runner):
                 )
             surviving_ids = cells["cell_id"].to_numpy(dtype=np.int64)
             features, surviving_ids, valid = feature_store.select(surviving_ids)
-            feature_store.close()
             if not valid.all():
                 # Mixed-output models can produce some cells without token maps.
                 cells = cells[valid].reset_index(drop=True)
+            if ckpt is not None:
+                _atomic_write_geoparquet(ckpt.dir / "final_cells.parquet", cells)
+                _atomic_save_npy(ckpt.dir / "final_features.npy", features)
+                _atomic_save_npy(ckpt.dir / "final_ids.npy", surviving_ids)
+                ckpt.mark_completed({"next_tile_idx": n_tiles})
             return cells, features, surviving_ids
 
-        feature_store.close()
+        if ckpt is not None:
+            _atomic_write_geoparquet(ckpt.dir / "final_cells.parquet", cells)
+            ckpt.mark_completed({"next_tile_idx": n_tiles})
         return cells

@@ -1,3 +1,4 @@
+import math
 from typing import TYPE_CHECKING, Literal
 
 from ._utils import get_torch_device, warn_deprecated
@@ -16,6 +17,7 @@ class Settings:
         # ``import lazyslide`` does not import torch; they resolve lazily on first
         # access (see their property getters).
         self.amp = False
+        self.checkpoint_interval = 300.0
         self.compile = False
         self.compile_kws = None
         self.pbar = True
@@ -25,6 +27,7 @@ class Settings:
         return {
             "amp",
             "autocast_dtype",
+            "checkpoint_interval",
             "compile",
             "compile_kws",
             "device",
@@ -45,6 +48,20 @@ class Settings:
             self._amp = bool(value)
             return
         raise TypeError("amp must be a boolean.")
+
+    # checkpoint_interval
+    @property
+    def checkpoint_interval(self) -> float:  # type: ignore[override]
+        return getattr(self, "_checkpoint_interval", 300.0)
+
+    @checkpoint_interval.setter
+    def checkpoint_interval(self, value) -> None:  # type: ignore[override]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("checkpoint_interval must be a non-negative number.")
+        value = float(value)
+        if value < 0 or math.isnan(value):
+            raise ValueError("checkpoint_interval must be non-negative.")
+        self._checkpoint_interval = value
 
     # compile
     @property

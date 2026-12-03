@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -13,6 +13,15 @@ from wsidata import TileSpec, WSIData
 from wsidata.io import add_features
 
 from lazyslide import _api
+from lazyslide._checkpoint import (
+    CheckpointManager,
+    advise_dontneed,
+    fingerprint_amp,
+    fingerprint_model,
+    fingerprint_tiles,
+    resumable_subset,
+    validate_checkpoint_loader_kwargs,
+)
 from lazyslide._const import Key
 from lazyslide._utils import default_pbar, deprecated_alias, find_stack_level
 from lazyslide.preprocess._tiles import _add_tiles
@@ -40,7 +49,13 @@ def load_models(model_name: str, dense=False, model_path=None, token=None, **kwa
 
 
 def to_numpy(t):
-    return t if isinstance(t, np.ndarray) else t.cpu().numpy()
+    if isinstance(t, np.ndarray):
+        return t
+    import torch
+
+    if t.dtype == torch.bfloat16:
+        return t.detach().float().cpu().numpy()
+    return t.detach().cpu().numpy()
 
 
 DEFAULT_POOL_MODE = {
@@ -84,6 +99,10 @@ def feature_extraction(
     # For results
     key_added: str | None = None,
     return_features: bool = False,
+    # For checkpointing
+    checkpoint: str | Path | None = None,
+    checkpoint_interval: float | None = None,
+    checkpoint_mode: Literal["resume", "overwrite"] = "resume",
     **kwargs,
 ):
     """
@@ -161,6 +180,17 @@ def feature_extraction(
     return_features : bool, default: False
         Whether to return the extracted features.
         If `dense=True`, will return a (features, dense_features)
+    checkpoint : str or Path, optional
+        Directory path for saving and resuming run progress. When provided,
+        extracted features are flushed periodically to disk so interrupted runs
+        resume automatically.
+    checkpoint_interval : float, optional
+        Minimum interval in seconds between checkpoint flushes. If None, uses
+        ``settings.checkpoint_interval``. Set to ``0`` to flush every batch.
+    checkpoint_mode : {"resume", "overwrite"}, default: "resume"
+        How to handle an existing checkpoint at ``checkpoint``. ``"resume"``
+        validates compatibility and continues from the last committed tile;
+        ``"overwrite"`` discards previous checkpoint artifacts and starts fresh.
 
     Returns
     -------
@@ -197,8 +227,13 @@ def feature_extraction(
     device = _api.default_value("device", device)
     pbar = _api.default_value("pbar", pbar)
 
+    if checkpoint is not None:
+        validate_checkpoint_loader_kwargs(kwargs)
+
     load_kws = {} if load_kws is None else load_kws
 
+    raw_model = model
+    custom_transform = transform is not None
     # The model's own name picks its pooling default; `model_name` only names the
     # output, so renaming a model doesn't change how its features are pooled
     own_name = None
@@ -244,12 +279,6 @@ def feature_extraction(
         else:
             key_added = model.__class__.__name__
         key_added = Key.feature(key_added, tile_key)
-    with suppress(Exception):
-        model.to(device)
-    model = _api.maybe_compile(model, compile, compile_kws)
-
-    if transform is None and isinstance(model, ModelBaseProtocol):
-        transform = model.get_transform()
 
     n_tiles = len(wsi.shapes[tile_key])
 
@@ -261,70 +290,242 @@ def feature_extraction(
                 "As the vision token in dense mode maybe fit for text-image query.",
                 stacklevel=find_stack_level(),
             )
-        if isinstance(model, ViTModelProtocol):
-            token_tiles, token_tiles_spec = subdivide_tiles(
-                wsi, model.grid_size, tile_key
-            )
-        else:
+        if not isinstance(model, ViTModelProtocol):
             raise NotImplementedError(
                 "Dense features are only supported for ViT models."
             )
+        if n_tiles == 0:
+            raise ValueError(f"Empty dataframe in the specified tile_key='{tile_key}'.")
         if pool_mode is None:
             pool_mode = DEFAULT_POOL_MODE.get(own_name, "cls")
         if pool_mode not in ["cls", "cls_patch_mean"]:
             raise ValueError(f"Invalid pool_mode: {pool_mode}")
 
-    with default_pbar(disable=not pbar) as progress_bar:
-        task = progress_bar.add_task("Extracting features", total=n_tiles)
-        dataset = wsi.ds.tile_images(tile_key=tile_key, transform=transform)
-        # User-supplied kwargs win over our defaults
-        loader_kws = {
-            **_api.loader_kws(device, num_workers, prefetch_factor),
-            **kwargs,
+    ckpt_ctx = nullcontext(None)
+    if checkpoint is not None:
+        model_fp, unverified = fingerprint_model(
+            raw_model if raw_model is not None else model,
+            model_name=model_name,
+            model_path=model_path,
+            extra={"jit": jit, "load_kws": load_kws},
+        )
+        if custom_transform:
+            unverified.append(
+                "Custom `transform` cannot be verified for changes on resume."
+            )
+        fp = {
+            "tiles": fingerprint_tiles(wsi, tile_key),
+            "model": model_fp,
+            "dense": bool(dense),
+            "pool_mode": pool_mode if dense else None,
+            "custom_transform": custom_transform,
         }
-        non_blocking = loader_kws.get("pin_memory", False)
-        loader = DataLoader(dataset, batch_size=batch_size, **loader_kws)
-        # Extract features
-        dense_features = []
-        features = []
-        amp_ctx = _api.autocast(device, amp, autocast_dtype)
-        with amp_ctx, torch.inference_mode():
-            for batch in loader:
-                image = batch["image"].to(device, non_blocking=non_blocking)
-                if dense and isinstance(model, ViTModelProtocol):
-                    dense_tokens: DenseTokens = model.encode_image_dense(image)
-                    patch_mean = dense_tokens.patch_tokens.mean(1)
-                    # Keep (batch_size, n_patches, embed_dim) — flatten per-tile later to preserve order
-                    dense_feature = dense_tokens.patch_tokens.reshape(
-                        -1, dense_tokens.patch_tokens.shape[-1]
-                    )
-                    if pool_mode == "cls":
-                        output = dense_tokens.cls_token
-                    elif pool_mode == "cls_patch_mean":
-                        output = torch.cat([dense_tokens.cls_token, patch_mean], dim=-1)
-                    else:
-                        raise ValueError(f"Invalid pool_mode: {pool_mode}")
-                    dense_features.append(to_numpy(dense_feature))
-                elif isinstance(model, ImageModelProtocol):
-                    output = model.encode_image(image)
-                elif callable(model):
-                    output = model(image)
-                else:
-                    raise TypeError(
-                        f"Model {type(model)} is not callable and does not have encode_image method."
-                    )
-                features.append(to_numpy(output))
-                progress_bar.update(task, advance=len(image))
-                del batch  # Free up memory
-        # The progress bar may not reach 100% if exit too early
-        # Force update
-        progress_bar.refresh()
-        features = np.vstack(features)
+        ckpt_ctx = CheckpointManager(
+            checkpoint,
+            task="feature_extraction",
+            fingerprint=fp,
+            soft_fingerprint=fingerprint_amp(amp, autocast_dtype),
+            unverified_warnings=unverified,
+            mode=checkpoint_mode,
+            interval=checkpoint_interval,
+        )
+
+    with ckpt_ctx as ckpt:
+        if ckpt is not None and ckpt.is_completed:
+            feat_file = ckpt.dir / "features.npy"
+            features = (
+                np.array(np.load(feat_file, mmap_mode="r"))
+                if feat_file.exists()
+                else np.empty((0, 0), dtype=np.float32)
+            )
+            dense_features = (
+                np.array(np.load(ckpt.dir / "dense_features.npy", mmap_mode="r"))
+                if dense
+                else None
+            )
+        else:
+            start_idx = ckpt.next_tile_idx if ckpt is not None else 0
+            if start_idx < n_tiles:
+                with suppress(Exception):
+                    model.to(device)
+                model = _api.maybe_compile(model, compile, compile_kws)
+                if transform is None and isinstance(model, ModelBaseProtocol):
+                    transform = model.get_transform()
+            feat_path = (ckpt.dir / "features.npy") if ckpt is not None else None
+            dense_path = (
+                (ckpt.dir / "dense_features.npy")
+                if (ckpt is not None and dense)
+                else None
+            )
+
+            feat_arr = None
+            dense_arr = None
+            n_patches = None
+            if (
+                ckpt is not None
+                and start_idx > 0
+                and feat_path is not None
+                and feat_path.exists()
+            ):
+                feat_arr = np.load(feat_path, mmap_mode="r+")
+                if dense and dense_path is not None and dense_path.exists():
+                    dense_arr = np.load(dense_path, mmap_mode="r+")
+                    n_patches = int(ckpt.meta["n_patches"])
+
+            sig_ctx = ckpt.guard_signals() if ckpt is not None else nullcontext()
+            with sig_ctx, default_pbar(disable=not pbar) as progress_bar:
+                task = progress_bar.add_task(
+                    "Extracting features", total=n_tiles, completed=start_idx
+                )
+                dataset = wsi.ds.tile_images(tile_key=tile_key, transform=transform)
+                run_dataset = (
+                    resumable_subset(dataset, start_idx)
+                    if start_idx < n_tiles
+                    else None
+                )
+                # User-supplied kwargs win over our defaults
+                loader_kws = {
+                    **_api.loader_kws(device, num_workers, prefetch_factor),
+                    **kwargs,
+                }
+                if ckpt is not None:
+                    loader_kws["shuffle"] = False
+                non_blocking = loader_kws.get("pin_memory", False)
+                loader = (
+                    DataLoader(run_dataset, batch_size=batch_size, **loader_kws)
+                    if run_dataset is not None
+                    else []
+                )
+                # Extract features
+                dense_features_list = []
+                features_list = []
+                processed = start_idx
+                amp_ctx = _api.autocast(device, amp, autocast_dtype)
+                try:
+                    with amp_ctx, torch.inference_mode():
+                        for batch in loader:
+                            image = batch["image"].to(device, non_blocking=non_blocking)
+                            bsz = len(image)
+                            dense_np = None
+                            if dense and isinstance(model, ViTModelProtocol):
+                                dense_tokens: DenseTokens = model.encode_image_dense(
+                                    image
+                                )
+                                patch_mean = dense_tokens.patch_tokens.mean(1)
+                                cur_n_patches = int(dense_tokens.patch_tokens.shape[1])
+                                # Keep (batch_size, n_patches, embed_dim) — flatten per-tile later to preserve order
+                                dense_feature = dense_tokens.patch_tokens.reshape(
+                                    -1, dense_tokens.patch_tokens.shape[-1]
+                                )
+                                if pool_mode == "cls":
+                                    output = dense_tokens.cls_token
+                                elif pool_mode == "cls_patch_mean":
+                                    output = torch.cat(
+                                        [dense_tokens.cls_token, patch_mean], dim=-1
+                                    )
+                                else:
+                                    raise ValueError(f"Invalid pool_mode: {pool_mode}")
+                                dense_np = to_numpy(dense_feature)
+                            elif isinstance(model, ImageModelProtocol):
+                                output = model.encode_image(image)
+                            elif callable(model):
+                                output = model(image)
+                            else:
+                                raise TypeError(
+                                    f"Model {type(model)} is not callable and does not have encode_image method."
+                                )
+                            out_np = to_numpy(output)
+
+                            if ckpt is not None:
+                                out_f32 = np.asarray(out_np, dtype=np.float32)
+                                if feat_arr is None:
+                                    assert feat_path is not None
+                                    feat_arr = np.lib.format.open_memmap(
+                                        feat_path,
+                                        mode="w+",
+                                        dtype=np.float32,
+                                        shape=(n_tiles, out_f32.shape[1]),
+                                    )
+                                feat_arr[processed : processed + bsz] = out_f32
+                                if dense and dense_np is not None:
+                                    dense_f32 = np.asarray(dense_np, dtype=np.float32)
+                                    if dense_arr is None:
+                                        assert dense_path is not None
+                                        n_patches = cur_n_patches
+                                        dense_arr = np.lib.format.open_memmap(
+                                            dense_path,
+                                            mode="w+",
+                                            dtype=np.float32,
+                                            shape=(
+                                                n_tiles * n_patches,
+                                                dense_f32.shape[1],
+                                            ),
+                                        )
+                                    assert n_patches is not None
+                                    dense_arr[
+                                        processed * n_patches : (processed + bsz)
+                                        * n_patches
+                                    ] = dense_f32
+                                processed += bsz
+                                if (
+                                    ckpt.interrupted_signal is not None
+                                    or ckpt.should_flush()
+                                ):
+                                    advise_dontneed(feat_arr, feat_path)
+                                    if dense_arr is not None:
+                                        advise_dontneed(dense_arr, dense_path)
+                                    meta = {}
+                                    if n_patches is not None:
+                                        meta["n_patches"] = n_patches
+                                    ckpt.commit(
+                                        {"next_tile_idx": processed, "meta": meta}
+                                    )
+                                    ckpt.raise_if_interrupted()
+                            else:
+                                features_list.append(out_np)
+                                if dense and dense_np is not None:
+                                    dense_features_list.append(dense_np)
+                                processed += bsz
+
+                            progress_bar.update(task, advance=bsz)
+                            del batch  # Free up memory
+                except KeyboardInterrupt:
+                    if ckpt is not None and feat_arr is not None:
+                        advise_dontneed(feat_arr, feat_path)
+                        if dense_arr is not None:
+                            advise_dontneed(dense_arr, dense_path)
+                        meta = {}
+                        if n_patches is not None:
+                            meta["n_patches"] = n_patches
+                        ckpt.commit({"next_tile_idx": processed, "meta": meta})
+                    raise
+                # The progress bar may not reach 100% if exit too early
+                # Force update
+                progress_bar.refresh()
+
+            if ckpt is not None:
+                if feat_arr is not None:
+                    advise_dontneed(feat_arr, feat_path)
+                if dense_arr is not None:
+                    advise_dontneed(dense_arr, dense_path)
+                meta = {}
+                if n_patches is not None:
+                    meta["n_patches"] = n_patches
+                ckpt.mark_completed({"next_tile_idx": n_tiles, "meta": meta})
+                features = (
+                    np.array(feat_arr)
+                    if feat_arr is not None
+                    else np.empty((0, 0), dtype=np.float32)
+                )
+                dense_features = np.array(dense_arr) if dense_arr is not None else None
+            else:
+                features = np.vstack(features_list)
+                dense_features = np.vstack(dense_features_list) if dense else None
 
     add_features(wsi, key=key_added, tile_key=tile_key, features=features)
     if dense:
+        token_tiles, token_tiles_spec = subdivide_tiles(wsi, model.grid_size, tile_key)
         _add_tiles(wsi, token_tiles, token_tiles_spec, key_added=f"{tile_key}_dense")
-        dense_features = np.vstack(dense_features)
         add_features(
             wsi,
             key=f"{key_added}_dense",
