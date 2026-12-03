@@ -1,4 +1,5 @@
 import numpy as np
+from scipy import sparse
 from wsidata import WSIData
 
 from lazyslide._const import Key
@@ -64,14 +65,23 @@ def spatial_features(
         raise ValueError(
             "The tile graph is needed to transform feature with spatial smoothing. Please run `pp.tile_graph` first."
         )
-    A = A + np.eye(A.shape[0])
-    # L1 norm for each row
-    norms = np.sum(np.abs(A), axis=1)
-    # Normalize the array
-    A_norm = A / norms
-
     feature_key = wsi._check_feature_key(feature_key, tile_key)
     feature_X = wsi.tables[feature_key].X
-    A_spatial = np.transpose(feature_X) @ A_norm
-    A_spatial = np.transpose(A_spatial)
+
+    if sparse.issparse(A):
+        A = A + sparse.diags(1.0 - A.diagonal(), format="csr")
+        norms = np.asarray(np.abs(A).sum(axis=1)).ravel()
+        inv_norms = np.divide(
+            1.0, norms, out=np.zeros_like(norms, dtype=float), where=norms != 0
+        )
+        A_norm = sparse.diags(inv_norms) @ A
+    else:
+        A = np.array(A, dtype=float, copy=True)
+        np.fill_diagonal(A, 1.0)
+        norms = np.sum(np.abs(A), axis=1, keepdims=True)
+        A_norm = np.divide(A, norms, out=np.zeros_like(A), where=norms != 0)
+
+    A_spatial = A_norm @ feature_X
+    if sparse.issparse(A_spatial):
+        A_spatial = A_spatial.toarray()
     wsi.tables[feature_key].layers[layer_key] = np.asarray(A_spatial)
