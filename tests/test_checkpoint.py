@@ -4,7 +4,6 @@ tile-extent output canvas in ``virtual_stain``."""
 from __future__ import annotations
 
 import json
-import os
 import signal
 from pathlib import Path
 
@@ -50,7 +49,7 @@ def _interrupt_model(
             if mode == "keyboard":
                 raise KeyboardInterrupt("simulated interrupt")
             if mode == "sigterm":
-                os.kill(os.getpid(), signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
         return out
 
     setattr(model, method_name, wrapped)

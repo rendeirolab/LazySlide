@@ -602,6 +602,8 @@ class SemanticSegmentationRunner(Runner):
         self.checkpoint_mode = checkpoint_mode
         self._checkpoint_task = _checkpoint_task
         self._checkpoint_extra_fp = dict(_checkpoint_extra_fp or {})
+        if self.checkpoint is None:
+            self._prepare_model()
 
         self.tile_spec = wsi.tile_spec(tile_key)
         tissue_key = self.tile_spec.tissue_name
@@ -1144,6 +1146,8 @@ class CellSegmentationRunner(Runner):
         self.checkpoint_interval = checkpoint_interval
         self.checkpoint_mode = checkpoint_mode
         self._checkpoint_extra_fp = dict(_checkpoint_extra_fp or {})
+        if self.checkpoint is None:
+            self._prepare_model()
         if postprocess_workers < 0:
             raise ValueError("postprocess_workers must be non-negative")
         self.postprocess_workers = postprocess_workers
