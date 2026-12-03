@@ -1,3 +1,4 @@
+from ._decision import tile_decision
 from ._domain import spatial_domain, tile_shaper
 from ._feature_prediction import feature_prediction
 from ._features import feature_aggregation, feature_extraction
@@ -21,6 +22,7 @@ __all__ = [
     "spatial_features",
     "text_embedding",
     "text_image_similarity",
+    "tile_decision",
     "tile_prediction",
     "tile_shaper",
     "tissue_props",

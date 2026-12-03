@@ -27,6 +27,7 @@ Tissue/Tile Properties
 
     tl.tissue_props
     tl.tile_prediction
+    tl.tile_decision
 
 
 Tissue Spatial Domain

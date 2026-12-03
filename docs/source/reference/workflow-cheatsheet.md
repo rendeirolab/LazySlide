@@ -13,6 +13,7 @@
 | Run semantic segmentation | `zs.seg.semantic(...)` | class shapes |
 | Extract tile embeddings | `zs.tl.feature_extraction(...)` | feature table |
 | Predict from tile images | `zs.tl.tile_prediction(...)` | columns on tile shapes |
+| Run structured tile decisions | `zs.tl.tile_decision(...)` | summary columns on tile shapes + probability table |
 | Predict from embeddings | `zs.tl.feature_prediction(...)` | prediction table |
 | Aggregate features | `zs.tl.feature_aggregation(...)` | data inside feature table |
 | Identify spatial domains | `zs.tl.spatial_domain(...)` | columns on tile shapes |

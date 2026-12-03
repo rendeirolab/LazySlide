@@ -59,7 +59,7 @@ dependencies = [
     "scipy>=1.15.1",
     "numba>=0.60.0",
     "huggingface-hub>=0.34.0",  # first release with the `hf` CLI the docs use
-    "lazyslide-models>=0.1.0",
+    "lazyslide-models>=0.2.0",
 ]
 
 [project.urls]
@@ -236,7 +236,7 @@ model = [
 
 
 [tool.uv.sources]
-lazyslide-models = { git = "https://github.com/rendeirolab/lazyslide-models.git", branch = "main" }
+# lazyslide-models = { git = "https://github.com/rendeirolab/lazyslide-models.git", branch = "main" }
 # lazyslide-models = { path = "../lazyslide-models", editable = true }
 # wsidata = { git = "https://github.com/rendeirolab/wsidata", branch = "main" }
 # wsidata = { path = "../wsidata", editable = true }
