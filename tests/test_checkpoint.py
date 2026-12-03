@@ -1631,3 +1631,161 @@ def test_tile_decision_sigterm_and_resume(wsi_small, tmp_path: Path):
         if "sig_dec" in wsi_small.tables:
             del wsi_small.tables["sig_dec"]
         wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
+
+
+def test_tile_decision_reordered_questions_and_options_mismatch(
+    wsi_small, tmp_path: Path
+):
+    from lazyslide_models import Choice, YesNo
+
+    ckpt_dir = tmp_path / "decision_order_ckpt"
+    tile_cols_before = list(wsi_small["tiles"].columns)
+
+    try:
+        interrupter, _ = _interrupt_model(
+            _DeterministicDecisionModel(), "decide", fail_after=2
+        )
+        with pytest.raises(KeyboardInterrupt):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=interrupter,
+                questions={
+                    "tissue": Choice("Tissue?", ["tumor", "stroma"]),
+                    "necrosis": YesNo("Necrosis?"),
+                },
+                key_added="order_dec",
+                batch_size=4,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                checkpoint_interval=0,
+            )
+
+        # Reordered questions dict keys must raise CheckpointMismatchError
+        with pytest.raises(CheckpointMismatchError):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=_DeterministicDecisionModel(),
+                questions={
+                    "necrosis": YesNo("Necrosis?"),
+                    "tissue": Choice("Tissue?", ["tumor", "stroma"]),
+                },
+                key_added="order_dec",
+                batch_size=4,
+                pbar=False,
+                checkpoint=ckpt_dir,
+            )
+
+        # Reordered Choice options must raise CheckpointMismatchError
+        with pytest.raises(CheckpointMismatchError):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=_DeterministicDecisionModel(),
+                questions={
+                    "tissue": Choice("Tissue?", ["stroma", "tumor"]),
+                    "necrosis": YesNo("Necrosis?"),
+                },
+                key_added="order_dec",
+                batch_size=4,
+                pbar=False,
+                checkpoint=ckpt_dir,
+            )
+    finally:
+        if "order_dec" in wsi_small.tables:
+            del wsi_small.tables["order_dec"]
+        wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
+
+
+def test_tile_decision_opaque_model_kwargs_warns_and_resumes(wsi_small, tmp_path: Path):
+    class _OpaqueCfg:
+        pass
+
+    ckpt_dir = tmp_path / "decision_opaque_kwargs_ckpt"
+    tile_cols_before = list(wsi_small["tiles"].columns)
+
+    try:
+        interrupter, _ = _interrupt_model(
+            _DeterministicDecisionModel(), "decide", fail_after=2
+        )
+        with pytest.raises(KeyboardInterrupt):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=interrupter,
+                question="Necrosis?",
+                key_added="opaque_dec",
+                batch_size=4,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                checkpoint_interval=0,
+                cfg=_OpaqueCfg(),
+            )
+
+        # A fresh _OpaqueCfg instance (different memory address) warns and resumes cleanly
+        with pytest.warns(UserWarning, match="Non-JSON-serializable model_kwargs"):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=_DeterministicDecisionModel(),
+                question="Necrosis?",
+                key_added="opaque_dec",
+                batch_size=4,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                checkpoint_interval=0,
+                cfg=_OpaqueCfg(),
+            )
+        assert wsi_small.tables["opaque_dec"].X.shape == (len(wsi_small["tiles"]), 2)
+    finally:
+        if "opaque_dec" in wsi_small.tables:
+            del wsi_small.tables["opaque_dec"]
+        wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
+
+
+def test_tile_decision_chunk_roundtrip_string_dtype_and_optional_fields(
+    tmp_path: Path,
+):
+    from lazyslide_models import DecisionResult
+
+    from lazyslide.tools._decision import (
+        _load_decision_chunks,
+        _write_decision_chunk,
+    )
+
+    chunks_dir = tmp_path / "chunks"
+    q_names = ["obj_scalars", "continuous_score"]
+    obj_vals = np.empty(3, dtype=object)
+    obj_vals[:] = [np.int64(1), "label", None]
+
+    chunk_results = {
+        "obj_scalars": DecisionResult(
+            values=obj_vals, probs=None, confidence=None, options=None, logits=None
+        ),
+        "continuous_score": DecisionResult(
+            values=np.array([0.25, 0.5, 0.75], dtype=np.float32),
+            probs=None,
+            confidence=None,
+            options=None,
+            logits=None,
+        ),
+    }
+    if hasattr(np, "dtypes") and hasattr(np.dtypes, "StringDType"):
+        q_names.append("str_dtype")
+        chunk_results["str_dtype"] = DecisionResult(
+            values=np.array(["a", "b", "c"], dtype=np.dtypes.StringDType()),
+            probs=None,
+            confidence=None,
+            options=("a", "b", "c"),
+            logits=None,
+        )
+
+    name = _write_decision_chunk(chunks_dir, 1, q_names, chunk_results)
+    loaded = _load_decision_chunks(chunks_dir, [name], q_names)
+
+    assert list(loaded["obj_scalars"].values) == [1, "label", None]
+    assert loaded["obj_scalars"].probs is None
+    assert loaded["obj_scalars"].logits is None
+    assert loaded["obj_scalars"].options is None
+    np.testing.assert_allclose(
+        loaded["continuous_score"].values, [0.25, 0.5, 0.75], atol=1e-6
+    )
+    if "str_dtype" in loaded:
+        assert list(loaded["str_dtype"].values) == ["a", "b", "c"]
+        assert loaded["str_dtype"].options == ("a", "b", "c")
