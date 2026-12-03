@@ -69,16 +69,17 @@ def spatial_features(
     feature_X = wsi.tables[feature_key].X
 
     if sparse.issparse(A):
-        A = A + sparse.eye(A.shape[0], format="csr")
+        A = A + sparse.diags(1.0 - A.diagonal(), format="csr")
         norms = np.asarray(np.abs(A).sum(axis=1)).ravel()
         inv_norms = np.divide(
-            1.0, norms, out=np.zeros_like(norms, dtype=float), where=norms > 0
+            1.0, norms, out=np.zeros_like(norms, dtype=float), where=norms != 0
         )
         A_norm = sparse.diags(inv_norms) @ A
     else:
-        A = np.asarray(A, dtype=float) + np.eye(A.shape[0])
+        A = np.array(A, dtype=float, copy=True)
+        np.fill_diagonal(A, 1.0)
         norms = np.sum(np.abs(A), axis=1, keepdims=True)
-        A_norm = np.divide(A, norms, out=np.zeros_like(A), where=norms > 0)
+        A_norm = np.divide(A, norms, out=np.zeros_like(A), where=norms != 0)
 
     A_spatial = A_norm @ feature_X
     if sparse.issparse(A_spatial):

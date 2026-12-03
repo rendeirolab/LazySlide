@@ -92,6 +92,45 @@ def test_smoothing_dense_adjacency_array():
     np.testing.assert_allclose(smoothed, expected)
 
 
+@pytest.mark.parametrize("as_sparse", [True, False])
+def test_smoothing_does_not_double_count_existing_diagonal(as_sparse):
+    """Graphs that already include self-loops (e.g. set_diag=True) must not double-weight self."""
+    adj_dense = np.array(
+        [
+            [1.0, 1.0],
+            [1.0, 1.0],
+        ]
+    )
+    adj = csr_matrix(adj_dense) if as_sparse else adj_dense
+    features = np.array([[0.0], [10.0]])
+    wsi = _make_stub_wsi(adj, features)
+
+    spatial_features(wsi, "feat")
+
+    smoothed = wsi.tables["feat_tiles"].layers["spatial_features"]
+    np.testing.assert_allclose(smoothed, np.array([[5.0], [5.0]]))
+
+
+@pytest.mark.parametrize("as_sparse", [True, False])
+def test_smoothing_propagates_nan_weights(as_sparse):
+    """NaN weights in the connectivity matrix must propagate instead of being silently zeroed."""
+    adj_dense = np.array(
+        [
+            [0.0, np.nan],
+            [1.0, 0.0],
+        ]
+    )
+    adj = csr_matrix(adj_dense) if as_sparse else adj_dense
+    features = np.array([[1.0, 2.0], [3.0, 4.0]])
+    wsi = _make_stub_wsi(adj, features)
+
+    spatial_features(wsi, "feat")
+
+    smoothed = wsi.tables["feat_tiles"].layers["spatial_features"]
+    assert np.isnan(smoothed[0]).all()
+    np.testing.assert_allclose(smoothed[1], np.array([2.0, 3.0]))
+
+
 class TestSpatialFeatures:
     """Test class for spatial_features function."""
 
