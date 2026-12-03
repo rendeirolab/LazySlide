@@ -113,6 +113,29 @@ def _atomic_save_npy(path: Path, arr: np.ndarray) -> None:
         raise
 
 
+def _atomic_save_npz(path: Path, arrays: dict[str, np.ndarray]) -> None:
+    """Write a ``.npz`` archive atomically via temp file + fsync + replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.stem}.",
+        suffix=".npz.tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.savez(fh, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _atomic_write_parquet(df: Any, path: Path) -> None:
     """Write a pandas/geopandas DataFrame to Parquet atomically with fsync."""
     path = Path(path)

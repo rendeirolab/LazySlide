@@ -1262,3 +1262,372 @@ def test_seg_artifact_interrupt_and_resume(wsi_small, tmp_path: Path):
         for k in ("ref_art_ckpt", "res_art_ckpt"):
             if k in wsi_small.shapes:
                 del wsi_small.shapes[k]
+
+
+from lazyslide_models import DecisionModel as _DecisionModelBase
+
+
+class _DeterministicDecisionModel(_DecisionModelBase):
+    """Deterministic image DecisionModel for checkpoint tests."""
+
+    input_type = "image"
+
+    def __init__(self, *, return_logits: bool = True):
+        self.model = torch.nn.Identity()
+        self.return_logits = return_logits
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "det_decision"
+
+    def to(self, device):
+        return self
+
+    def get_transform(self):
+        return None
+
+    def decide(self, images, questions, **kwargs):
+        from lazyslide_models import Choice, DecisionResult, Score, YesNo
+
+        self.calls += 1
+        b = len(images)
+        if isinstance(images, torch.Tensor):
+            means = images.float().reshape(b, -1).mean(dim=1).cpu().numpy()
+        else:
+            means = np.asarray(
+                [np.asarray(im, dtype=np.float32).mean() for im in images],
+                dtype=np.float32,
+            )
+        # Scale deterministically into [0.05, 0.95]
+        s = (means % 1.0) * 0.9 + 0.05
+        out = {}
+        for q_name, q in questions.items():
+            if isinstance(q, Choice):
+                opts = list(q.normalized_options(include_other=True).keys())
+                k = len(opts)
+                raw = np.stack(
+                    [np.abs(np.sin(s * (i + 1) + 0.3 * i)) + 0.1 for i in range(k)],
+                    axis=1,
+                ).astype(np.float32)
+                probs = raw / raw.sum(axis=1, keepdims=True)
+                logits = np.log(probs + 1e-6) if self.return_logits else None
+                out[q_name] = DecisionResult.from_choice_probs(
+                    probs, opts, logits=logits
+                )
+            elif isinstance(q, YesNo):
+                p_yes = s.astype(np.float32)
+                logits = np.log(p_yes / (1.0 - p_yes)) if self.return_logits else None
+                out[q_name] = DecisionResult.from_yes_no_probs(p_yes, logits=logits)
+            elif isinstance(q, Score):
+                k = len(q.scale_values)
+                raw = np.stack(
+                    [np.abs(np.cos(s * (i + 1))) + 0.1 for i in range(k)],
+                    axis=1,
+                ).astype(np.float32)
+                probs = raw / raw.sum(axis=1, keepdims=True)
+                logits = np.log(probs + 1e-6) if self.return_logits else None
+                out[q_name] = DecisionResult.from_score_probs(
+                    probs, q.scale_values, options=q.option_ids, logits=logits
+                )
+        return out
+
+
+def test_tile_decision_interrupt_resume_and_reload(wsi_small, tmp_path: Path):
+    from lazyslide_models import Choice, Score, YesNo
+
+    questions = {
+        "tissue": Choice("Tissue?", ["tumor", "stroma", "normal"], allow_other=True),
+        "necrosis": YesNo("Necrosis?"),
+        "grade": Score("Grade?", {0: "none", 1: "mild", 2: "severe"}),
+    }
+    ckpt_dir = tmp_path / "decision_ckpt"
+    tile_cols_before = list(wsi_small["tiles"].columns)
+
+    try:
+        zs.tl.tile_decision(
+            wsi_small,
+            model=_DeterministicDecisionModel(),
+            questions=questions,
+            key_added="dec_ref",
+            batch_size=4,
+            pbar=False,
+        )
+        ref_adata = wsi_small.tables["dec_ref"].copy()
+        ref_labels = wsi_small["tiles"]["tissue_label"].copy()
+        ref_prob = wsi_small["tiles"]["tissue_prob"].copy()
+        ref_nec = wsi_small["tiles"]["necrosis"].copy()
+        ref_grade = wsi_small["tiles"]["grade"].copy()
+
+        interrupter, _ = _interrupt_model(
+            _DeterministicDecisionModel(), "decide", fail_after=2
+        )
+        with pytest.raises(KeyboardInterrupt):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=interrupter,
+                questions=questions,
+                key_added="dec_res",
+                batch_size=4,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                checkpoint_interval=0,
+            )
+
+        # Resume with different batch_size
+        zs.tl.tile_decision(
+            wsi_small,
+            model=_DeterministicDecisionModel(),
+            questions=questions,
+            key_added="dec_res",
+            batch_size=6,
+            pbar=False,
+            checkpoint=ckpt_dir,
+            checkpoint_interval=0,
+        )
+        res_adata = wsi_small.tables["dec_res"]
+        np.testing.assert_allclose(res_adata.X, ref_adata.X, atol=1e-6)
+        assert list(wsi_small["tiles"]["tissue_label"]) == list(ref_labels)
+        np.testing.assert_allclose(
+            wsi_small["tiles"]["tissue_prob"], ref_prob, atol=1e-6
+        )
+        np.testing.assert_allclose(wsi_small["tiles"]["necrosis"], ref_nec, atol=1e-6)
+        np.testing.assert_allclose(wsi_small["tiles"]["grade"], ref_grade, atol=1e-6)
+        for k in ref_adata.obsm:
+            np.testing.assert_allclose(
+                np.asarray(res_adata.obsm[k]), np.asarray(ref_adata.obsm[k]), atol=1e-6
+            )
+
+        # Reload completed checkpoint without calling model.decide
+        spy = _DeterministicDecisionModel()
+        zs.tl.tile_decision(
+            wsi_small,
+            model=spy,
+            questions=questions,
+            key_added="dec_reload",
+            batch_size=4,
+            pbar=False,
+            checkpoint=ckpt_dir,
+        )
+        assert spy.calls == 0
+        np.testing.assert_allclose(
+            wsi_small.tables["dec_reload"].X, ref_adata.X, atol=1e-6
+        )
+    finally:
+        for k in ("dec_ref", "dec_res", "dec_reload"):
+            if k in wsi_small.tables:
+                del wsi_small.tables[k]
+        wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
+
+
+def test_tile_decision_tile_mask_resume_and_mismatch(wsi_small, tmp_path: Path):
+    n_tiles = len(wsi_small["tiles"])
+    mask = np.zeros(n_tiles, dtype=bool)
+    mask[::2] = True
+    ckpt_dir = tmp_path / "decision_mask_ckpt"
+    tile_cols_before = list(wsi_small["tiles"].columns)
+
+    try:
+        zs.tl.tile_decision(
+            wsi_small,
+            model=_DeterministicDecisionModel(),
+            question="Is tumor present?",
+            tile_mask=mask,
+            key_added="mask_ref",
+            batch_size=3,
+            pbar=False,
+            modality="H&E",
+        )
+        ref_X = wsi_small.tables["mask_ref"].X.copy()
+
+        interrupter, _ = _interrupt_model(
+            _DeterministicDecisionModel(), "decide", fail_after=2
+        )
+        with pytest.raises(KeyboardInterrupt):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=interrupter,
+                question="Is tumor present?",
+                tile_mask=mask,
+                key_added="mask_res",
+                batch_size=3,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                checkpoint_interval=0,
+                modality="H&E",
+            )
+
+        # Mismatched tile_mask raises CheckpointMismatchError
+        with pytest.raises(CheckpointMismatchError):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=_DeterministicDecisionModel(),
+                question="Is tumor present?",
+                tile_mask=~mask,
+                key_added="mask_res",
+                batch_size=3,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                modality="H&E",
+            )
+
+        # Mismatched model_kwargs raises CheckpointMismatchError
+        with pytest.raises(CheckpointMismatchError):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=_DeterministicDecisionModel(),
+                question="Is tumor present?",
+                tile_mask=mask,
+                key_added="mask_res",
+                batch_size=3,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                modality="IHC",
+            )
+
+        # Mismatched question raises CheckpointMismatchError
+        with pytest.raises(CheckpointMismatchError):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=_DeterministicDecisionModel(),
+                question="Different question?",
+                tile_mask=mask,
+                key_added="mask_res",
+                batch_size=3,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                modality="H&E",
+            )
+
+        # Resume with matching params succeeds and matches reference
+        zs.tl.tile_decision(
+            wsi_small,
+            model=_DeterministicDecisionModel(),
+            question="Is tumor present?",
+            tile_mask=mask,
+            key_added="mask_res",
+            batch_size=4,
+            pbar=False,
+            checkpoint=ckpt_dir,
+            checkpoint_interval=0,
+            modality="H&E",
+        )
+        np.testing.assert_allclose(
+            wsi_small.tables["mask_res"].X, ref_X, atol=1e-6, equal_nan=True
+        )
+        assert np.all(np.isnan(wsi_small.tables["mask_res"].X[~mask]))
+
+        # Overwrite with different mask succeeds
+        zs.tl.tile_decision(
+            wsi_small,
+            model=_DeterministicDecisionModel(),
+            question="Is tumor present?",
+            tile_mask=~mask,
+            key_added="mask_overwrite",
+            batch_size=4,
+            pbar=False,
+            checkpoint=ckpt_dir,
+            checkpoint_mode="overwrite",
+            modality="H&E",
+        )
+        assert np.all(np.isnan(wsi_small.tables["mask_overwrite"].X[mask]))
+        assert np.all(~np.isnan(wsi_small.tables["mask_overwrite"].X[~mask]))
+    finally:
+        for k in ("mask_ref", "mask_res", "mask_overwrite"):
+            if k in wsi_small.tables:
+                del wsi_small.tables[k]
+        wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
+
+
+def test_tile_decision_all_masked_checkpoint_and_reload(wsi_small, tmp_path: Path):
+    n_tiles = len(wsi_small["tiles"])
+    mask = np.zeros(n_tiles, dtype=bool)
+    ckpt_dir = tmp_path / "decision_empty_mask_ckpt"
+    tile_cols_before = list(wsi_small["tiles"].columns)
+
+    try:
+        spy1 = _DeterministicDecisionModel()
+        zs.tl.tile_decision(
+            wsi_small,
+            model=spy1,
+            question="Tissue?",
+            options=["a", "b"],
+            tile_mask=mask,
+            key_added="empty_mask_run",
+            pbar=False,
+            checkpoint=ckpt_dir,
+        )
+        assert spy1.calls == 0
+        assert wsi_small.tables["empty_mask_run"].X.shape == (n_tiles, 2)
+        assert np.all(np.isnan(wsi_small.tables["empty_mask_run"].X))
+
+        spy2 = _DeterministicDecisionModel()
+        del wsi_small.tables["empty_mask_run"]
+        wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
+        zs.tl.tile_decision(
+            wsi_small,
+            model=spy2,
+            question="Tissue?",
+            options=["a", "b"],
+            tile_mask=mask,
+            key_added="empty_mask_run",
+            pbar=False,
+            checkpoint=ckpt_dir,
+        )
+        assert spy2.calls == 0
+        assert wsi_small.tables["empty_mask_run"].X.shape == (n_tiles, 2)
+        assert np.all(np.isnan(wsi_small.tables["empty_mask_run"].X))
+    finally:
+        if "empty_mask_run" in wsi_small.tables:
+            del wsi_small.tables["empty_mask_run"]
+        wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
+
+
+def test_tile_decision_sigterm_and_resume(wsi_small, tmp_path: Path):
+    ckpt_dir = tmp_path / "decision_sigterm_ckpt"
+    tile_cols_before = list(wsi_small["tiles"].columns)
+
+    sig_model = _DeterministicDecisionModel()
+    orig_decide = sig_model.decide
+
+    def _sigterm_decide(images, questions, **kwargs):
+        out = orig_decide(images, questions, **kwargs)
+        if sig_model.calls == 1:
+            signal.raise_signal(signal.SIGTERM)
+        return out
+
+    sig_model.decide = _sigterm_decide
+
+    try:
+        with pytest.raises(CheckpointInterrupted):
+            zs.tl.tile_decision(
+                wsi_small,
+                model=sig_model,
+                question="Necrosis?",
+                key_added="sig_dec",
+                batch_size=4,
+                pbar=False,
+                checkpoint=ckpt_dir,
+                checkpoint_interval=9999.0,
+            )
+
+        manifest = json.loads((ckpt_dir / "manifest.json").read_text())
+        assert manifest["state"]["status"] == "in_progress"
+        assert manifest["state"]["next_tile_idx"] == 4
+
+        zs.tl.tile_decision(
+            wsi_small,
+            model=_DeterministicDecisionModel(),
+            question="Necrosis?",
+            key_added="sig_dec",
+            batch_size=4,
+            pbar=False,
+            checkpoint=ckpt_dir,
+            checkpoint_interval=0,
+        )
+        assert wsi_small.tables["sig_dec"].X.shape == (len(wsi_small["tiles"]), 2)
+        assert np.all(~np.isnan(wsi_small.tables["sig_dec"].X))
+    finally:
+        if "sig_dec" in wsi_small.tables:
+            del wsi_small.tables["sig_dec"]
+        wsi_small.shapes["tiles"] = wsi_small.shapes["tiles"][tile_cols_before]
