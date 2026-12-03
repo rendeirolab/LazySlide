@@ -269,6 +269,7 @@ def generate_models_rst(app, config):
             },
         ),
         "tile_prediction": ("Tile prediction models", "tile_prediction", set()),
+        "decision": ("Decision models", "decision", set()),
         "feature_prediction": (
             "Feature prediction models",
             "feature_prediction",
