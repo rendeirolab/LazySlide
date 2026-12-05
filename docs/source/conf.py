@@ -1,6 +1,7 @@
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 from datetime import UTC, datetime
@@ -9,6 +10,8 @@ from pathlib import Path
 from natsort import natsorted
 
 import lazyslide
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "_ext"))
 
 project = "LazySlide"
 copyright = f"{datetime.now(tz=UTC).year}, Rendeiro Lab"
@@ -32,6 +35,7 @@ extensions = [
     "sphinx_contributors",
     "myst_nb",
     "myst_sphinx_gallery",
+    "llms_txt",
 ]
 autoclass_content = "class"
 autodoc_docstring_signature = True
