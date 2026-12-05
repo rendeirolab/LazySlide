@@ -6,6 +6,7 @@ When running on a server/HPC or verifying a pipeline autonomously, render plots 
 
 ```python
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import lazyslide as zs

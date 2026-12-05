@@ -7,13 +7,17 @@ All models live in `lazyslide_models` (do not import `lazyslide.models`):
 ```python
 from lazyslide_models import MODEL_REGISTRY, list_models
 
-list_models()                   # all registered models
-list_models("vision")           # tile feature extractors (UNI, Virchow, GigaPath, H-optimus, ...)
-list_models("multimodal")       # vision-language models (CONCH, PLIP, TITAN, MUSK, ...)
-list_models("segmentation")     # cell, tissue, artifact, semantic models
+list_models()  # all registered models
+list_models(
+    "vision"
+)  # tile feature extractors (UNI, Virchow, GigaPath, H-optimus, ...)
+list_models("multimodal")  # vision-language models (CONCH, PLIP, TITAN, MUSK, ...)
+list_models("segmentation")  # cell, tissue, artifact, semantic models
 list_models("tile_prediction")  # tile-level predictors (DeepSpot-M, CV features, ...)
-list_models("decision")         # structured decision models (pathjev-p, ...)
-list_models("slide_encoder")    # slide-level aggregators (TITAN, Prism, GigaPath, CHIEF, ...)
+list_models("decision")  # structured decision models (pathjev-p, ...)
+list_models(
+    "slide_encoder"
+)  # slide-level aggregators (TITAN, Prism, GigaPath, CHIEF, ...)
 ```
 
 Any `timm` model with a feature extraction head is also accepted by `zs.tl.feature_extraction` (e.g. `model="resnet50"`).
@@ -31,18 +35,18 @@ Any `timm` model with a feature extraction head is also accepted by `zs.tl.featu
 ```python
 zs.tl.feature_extraction(
     wsi,
-    model="uni",              # registry key, timm name, or ImageModel instance
+    model="uni",  # registry key, timm name, or ImageModel instance
     tile_key="tiles",
     batch_size=32,
-    num_workers=0,            # increase carefully; raises host RAM
-    device="cuda",            # "cuda", "mps", "cpu", or None (auto)
-    amp=True,                 # mixed precision on supported GPUs
-    dense=False,              # True for ViT patch-token dense features (large storage!)
-    pool_mode=None,           # "cls" or "cls_patch_mean" for compatible ViTs
-    key_added=None,           # default: f"{model}_{tile_key}" (e.g. "uni_tiles")
-    checkpoint=None,          # path to resumable checkpoint file/dir
-    checkpoint_interval=None, # seconds between checkpoint flushes
-    checkpoint_mode="resume", # "resume" or "overwrite"
+    num_workers=0,  # increase carefully; raises host RAM
+    device="cuda",  # "cuda", "mps", "cpu", or None (auto)
+    amp=True,  # mixed precision on supported GPUs
+    dense=False,  # True for ViT patch-token dense features (large storage!)
+    pool_mode=None,  # "cls" or "cls_patch_mean" for compatible ViTs
+    key_added=None,  # default: f"{model}_{tile_key}" (e.g. "uni_tiles")
+    checkpoint=None,  # path to resumable checkpoint file/dir
+    checkpoint_interval=None,  # seconds between checkpoint flushes
+    checkpoint_mode="resume",  # "resume" or "overwrite"
 )
 ```
 
@@ -75,7 +79,9 @@ from lazyslide_models.tile_prediction import DeepSpotM
 
 zs.tl.tile_prediction(
     wsi,
-    DeepSpotM(genes=["BRAF", "CD37", "COL1A1"]),  # prefer marker panel over full ~19k genes
+    DeepSpotM(
+        genes=["BRAF", "CD37", "COL1A1"]
+    ),  # prefer marker panel over full ~19k genes
     tile_key="tiles",
     batch_size=16,
     checkpoint="deepspot.ckpt",
@@ -103,13 +109,15 @@ zs.tl.virtual_stain(
     wsi,
     model="rosie",
     tile_key="tiles",
-    canvas="tiles",            # "slide" (full slide extent) or "tiles" (tight tile bounding box)
+    canvas="tiles",  # "slide" (full slide extent) or "tiles" (tight tile bounding box)
     batch_size=32,
     checkpoint="stain.ckpt",
 )
 
 # Synthetic tile generation -> returns list[PIL.Image.Image]
-imgs = zs.tl.image_generation(wsi, model="cytosyn", prompt_tiles=slice(0, 4), num_images_per_tiles=2, seed=0)
+imgs = zs.tl.image_generation(
+    wsi, model="cytosyn", prompt_tiles=slice(0, 4), num_images_per_tiles=2, seed=0
+)
 ```
 
 ## Memory & Performance Tuning

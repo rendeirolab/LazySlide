@@ -32,8 +32,8 @@ Follow these habits before writing or running expensive WSI pipelines:
 
 1. **Inspect before assuming**:
    ```python
-   print(wsi.properties)          # dimensions, mpp, bounds
-   print(wsi.fetch.pyramids())    # available pyramid levels
+   print(wsi.properties)  # dimensions, mpp, bounds
+   print(wsi.fetch.pyramids())  # available pyramid levels
    print("shapes:", list(wsi.shapes))
    print("tables:", list(wsi.tables))
    ```
@@ -41,8 +41,11 @@ Follow these habits before writing or running expensive WSI pipelines:
 2. **Discover installed models programmatically** instead of guessing registry names:
    ```python
    from lazyslide_models import list_models
-   list_models()                  # all models
-   list_models("vision")          # also: "multimodal", "segmentation", "tile_prediction", "decision", "slide_encoder"
+
+   list_models()  # all models
+   list_models(
+       "vision"
+   )  # also: "multimodal", "segmentation", "tile_prediction", "decision", "slide_encoder"
    ```
 3. **Smoke-test fast**: Validate new pipelines on `zs.datasets.sample()` (or `gtex_artery()`, `gtex_small_intestine()`, `lung_carcinoma()`) with a small open model (e.g. `model="resnet50"`) before running gated foundation models on a full cohort.
 4. **Visually verify QC**: Save headless PNGs of `zs.pl.tissue(wsi)` and `zs.pl.tiles(wsi)` and inspect them when possible to catch bad tissue masks, missing tiles, or misaligned annotations.

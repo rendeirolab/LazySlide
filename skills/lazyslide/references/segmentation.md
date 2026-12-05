@@ -25,12 +25,12 @@ zs.pp.tile_tissues(wsi, tile_px=512, mpp=0.5)
 # Cell instance segmentation -> wsi.shapes["cells"]
 zs.seg.cells(
     wsi,
-    model="instanseg",         # e.g. "instanseg", "cellpose", "histoplus", "nulite"
+    model="instanseg",  # e.g. "instanseg", "cellpose", "histoplus", "nulite"
     tile_key="tiles",
     batch_size=4,
-    overlap_ownership=False,   # set True when using overlapping tiles to reduce duplicates
-    extract_features=False,    # True on compatible ViTs (e.g. histoplus) -> wsi.tables["cells_features"]
-    low_memory=False,          # True to lower RAM when extracting per-cell features
+    overlap_ownership=False,  # set True when using overlapping tiles to reduce duplicates
+    extract_features=False,  # True on compatible ViTs (e.g. histoplus) -> wsi.tables["cells_features"]
+    low_memory=False,  # True to lower RAM when extracting per-cell features
     checkpoint=None,
     key_added="cells",
 )
@@ -79,7 +79,7 @@ Segment regions matching text prompts using a similarity table + SAM:
 zs.seg.zero_shot(
     wsi,
     prompts=["tumor", "lymphocytes"],
-    table_key="...",           # similarity/feature table key
+    table_key="...",  # similarity/feature table key
     tile_key="tiles",
     tissue_key="tissues",
     threshold="otsu",
@@ -95,7 +95,7 @@ zs.seg.zero_shot(
 zs.io.load_annotations(
     wsi,
     "annotations.geojson",
-    in_bounds=False,           # toggle if coordinates use bounded-image origin vs level-0 slide origin
+    in_bounds=False,  # toggle if coordinates use bounded-image origin vs level-0 slide origin
     join_with="tissues",
     json_flatten="classification",
     key_added="annotations",

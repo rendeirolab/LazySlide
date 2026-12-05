@@ -20,7 +20,7 @@ zs.tl.text_image_similarity(
     text_emb,
     model="plip",
     tile_key="tiles",
-    softmax=True,              # set False for raw cosine similarities
+    softmax=True,  # set False for raw cosine similarities
     key_added="plip_sim",
 )
 
@@ -65,7 +65,7 @@ zs.tl.tile_decision(
     model="pathjev-p",
     question="Which Gleason pattern predominates in this prostate tissue?",
     options=["benign", "gp3", "gp4", "gp5"],
-    allow_other=True,          # optional catch-all "other" class
+    allow_other=True,  # optional catch-all "other" class
     key_added="gleason",
 )
 zs.pl.tiles(wsi, color="gleason_label")
@@ -91,9 +91,16 @@ zs.tl.tile_decision(
     wsi,
     model="pathjev-p",
     questions={
-        "tissue": Choice("What tissue type is shown?", ["tumor", "stroma", "normal"], allow_other=True),
+        "tissue": Choice(
+            "What tissue type is shown?",
+            ["tumor", "stroma", "normal"],
+            allow_other=True,
+        ),
         "necrosis": YesNo("Is necrosis present?"),
-        "til_grade": Score("Rate lymphocytic infiltration.", {0: "none", 1: "mild", 2: "moderate", 3: "dense"}),
+        "til_grade": Score(
+            "Rate lymphocytic infiltration.",
+            {0: "none", 1: "mild", 2: "moderate", 3: "dense"},
+        ),
     },
     key_added="pathjev_panel",
     checkpoint="pathjev.ckpt",

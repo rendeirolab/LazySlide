@@ -17,7 +17,7 @@ wsi.write(overwrite=True)
 Inspect metadata before running any resolution-dependent step:
 
 ```python
-print(wsi.properties)        # width, height, mpp, bounds, n_level
+print(wsi.properties)  # width, height, mpp, bounds, n_level
 print(wsi.fetch.pyramids())  # level dimensions and downsamples
 ```
 
@@ -34,9 +34,9 @@ Fast image-processing baseline (`wsi.shapes["tissues"]` by default):
 ```python
 zs.pp.find_tissues(
     wsi,
-    level=-1,                 # explicit level for reproducibility (default "auto")
-    method="otsu",            # "otsu" or "entropy"
-    min_tissue_area=0.001,    # fraction of slide area
+    level=-1,  # explicit level for reproducibility (default "auto")
+    method="otsu",  # "otsu" or "entropy"
+    min_tissue_area=0.001,  # fraction of slide area
     min_hole_area=1e-5,
     detect_holes=True,
     filter_artifacts=True,
@@ -65,15 +65,15 @@ Physical field of view is `tile_px * mpp` microns. Common nominal conventions (a
 ```python
 zs.pp.tile_tissues(
     wsi,
-    tile_px=256,              # int or (width, height)
-    mpp=0.5,                  # target resolution
-    slide_mpp=None,           # ONLY set if slide metadata lacks MPP and true MPP is known
-    overlap=None,             # e.g. 0.25 for 25% overlap (do NOT combine with stride_px)
-    stride_px=None,           # alternative to overlap
-    edge=False,               # include partial edge tiles
+    tile_px=256,  # int or (width, height)
+    mpp=0.5,  # target resolution
+    slide_mpp=None,  # ONLY set if slide metadata lacks MPP and true MPP is known
+    overlap=None,  # e.g. 0.25 for 25% overlap (do NOT combine with stride_px)
+    stride_px=None,  # alternative to overlap
+    edge=False,  # include partial edge tiles
     background_filter=True,
     background_fraction=0.3,  # max allowed background fraction
-    tissue_key="tissues",     # set None to tile whole slide
+    tissue_key="tissues",  # set None to tile whole slide
     key_added="tiles",
 )
 ```
@@ -103,6 +103,7 @@ Process each slide independently with its own `.zarr` store and explicit output 
 ```python
 from pathlib import Path
 import lazyslide as zs
+
 
 def process_slide(slide: Path, out_dir: Path) -> Path:
     store = out_dir / f"{slide.stem}.zarr"
