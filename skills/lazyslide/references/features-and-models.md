@@ -1,4 +1,4 @@
-# Models, Feature Extraction, Prediction & Virtual Staining
+# Models, Feature Extraction & Prediction
 
 ## Discovering Models
 
@@ -101,24 +101,7 @@ zs.tl.feature_prediction(
 )
 ```
 
-## Virtual Staining & Image Generation
-
-```python
-# Virtual staining -> writes raster image to wsi.images[image_key]
-zs.tl.virtual_stain(
-    wsi,
-    model="rosie",
-    tile_key="tiles",
-    canvas="tiles",  # "slide" (full slide extent) or "tiles" (tight tile bounding box)
-    batch_size=32,
-    checkpoint="stain.ckpt",
-)
-
-# Synthetic tile generation -> returns list[PIL.Image.Image]
-imgs = zs.tl.image_generation(
-    wsi, model="cytosyn", prompt_tiles=slice(0, 4), num_images_per_tiles=2, seed=0
-)
-```
+For virtual staining (`zs.tl.virtual_stain`) and synthetic tile generation (`zs.tl.image_generation`), see [virtual-staining.md](virtual-staining.md). For structured tile decisions (`zs.tl.tile_decision`), see [decision-models.md](decision-models.md).
 
 ## Memory & Performance Tuning
 

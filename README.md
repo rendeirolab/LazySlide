@@ -77,6 +77,18 @@ wsi = zs.open_wsi("path/to/slide.svs")
 
 New to digital pathology? Start with the [getting started guide](https://lazyslide.readthedocs.io/en/stable/getting-started/index.html). The [documentation](https://lazyslide.readthedocs.io) also has [tutorials](https://lazyslide.readthedocs.io/en/stable/tutorials/index.html), [how-to guides](https://lazyslide.readthedocs.io/en/stable/how-to/index.html), the [API reference](https://lazyslide.readthedocs.io/en/stable/api/index.html) and the [model zoo](https://lazyslide.readthedocs.io/en/stable/avail_models.html).
 
+## Using with coding agents
+
+LazySlide ships an [Agent Skill](skills/lazyslide/SKILL.md) with workflow guides and API conventions for coding agents (Claude Code, Codex, Cursor, Copilot, and others):
+
+```bash
+npx skills add rendeirolab/LazySlide
+```
+
+Or copy [skills/lazyslide](skills/lazyslide) directly into your project's `.claude/skills/lazyslide` (or `~/.claude/skills/lazyslide`) directory.
+
+For LLMs and tools that fetch documentation directly, machine-readable indexes are published at [`llms.txt`](https://lazyslide.readthedocs.io/en/stable/llms.txt) and [`llms-full.txt`](https://lazyslide.readthedocs.io/en/stable/llms-full.txt).
+
 ## Citation
 
 If you use LazySlide in your research, please cite:

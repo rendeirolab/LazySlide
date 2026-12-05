@@ -76,9 +76,11 @@ Load only the reference file(s) needed for the current task:
 | Task | Key APIs | Reference |
 |---|---|---|
 | Open slides, tissue detection, tiling, MPP, tile graphs, batch cohorts | `zs.open_wsi`, `zs.pp.find_tissues`, `zs.pp.tile_tissues`, `zs.pp.tile_graph`, `zs.tl.tissue_props`, `zs.agg_wsi` | [references/preprocessing.md](references/preprocessing.md) |
-| Model zoo, feature extraction, aggregation, tile/feature prediction, virtual staining, checkpointing, gated HF models | `lazyslide_models.list_models`, `zs.tl.feature_extraction`, `zs.tl.feature_aggregation`, `zs.tl.tile_prediction`, `zs.tl.feature_prediction`, `zs.tl.virtual_stain`, `zs.tl.image_generation` | [references/features-and-models.md](references/features-and-models.md) |
+| Model zoo, feature extraction, aggregation, tile/feature prediction, checkpointing, gated HF models | `lazyslide_models.list_models`, `zs.tl.feature_extraction`, `zs.tl.feature_aggregation`, `zs.tl.tile_prediction`, `zs.tl.feature_prediction` | [references/features-and-models.md](references/features-and-models.md) |
+| Virtual staining (H&E → multiplex markers / virtual RGB stains) & synthetic tile generation | `zs.tl.virtual_stain`, `zs.tl.image_generation` | [references/virtual-staining.md](references/virtual-staining.md) |
+| Structured decision models (Choice, YesNo, Score, multi-question panels, cascaded `tile_mask`) | `zs.tl.tile_decision` | [references/decision-models.md](references/decision-models.md) |
 | Cell, tissue, semantic, artifact, and zero-shot segmentation; QuPath/GeoJSON/NDPA I/O; metrics | `zs.seg.cells`, `zs.seg.cell_types`, `zs.seg.tissue`, `zs.seg.semantic`, `zs.seg.artifact`, `zs.seg.zero_shot`, `zs.io.*`, `zs.metrics.*` | [references/segmentation.md](references/segmentation.md) |
-| Vision-language zero-shot scoring, text search, slide captioning, structured tile decisions | `zs.tl.text_embedding`, `zs.tl.text_image_similarity`, `zs.tl.zero_shot_score`, `zs.tl.slide_caption`, `zs.tl.tile_decision` | [references/vision-language.md](references/vision-language.md) |
+| Vision-language zero-shot tile/slide scoring, text search, slide captioning | `zs.tl.text_embedding`, `zs.tl.text_image_similarity`, `zs.tl.zero_shot_score`, `zs.tl.slide_caption` | [references/vision-language.md](references/vision-language.md) |
 | Spatial features/domains, RNA linking, SpatialData layout, scanpy/squidpy handoff | `zs.tl.spatial_features`, `zs.tl.spatial_domain`, `zs.tl.tile_shaper`, `zs.tl.RNALinker` | [references/spatial-and-scverse.md](references/spatial-and-scverse.md) |
 | Plotting, headless visual QC PNGs, common errors & troubleshooting | `zs.pl.tissue`, `zs.pl.tiles`, `zs.pl.annotations`, `zs.pl.WSIViewer` | [references/plotting-and-qc.md](references/plotting-and-qc.md) |
 

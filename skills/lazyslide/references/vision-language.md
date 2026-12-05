@@ -1,4 +1,4 @@
-# Vision-Language Models & Structured Tile Decisions
+# Vision-Language Models
 
 ## Text-Image Similarity (Zero-Shot Tile Scoring / Search)
 
@@ -52,85 +52,4 @@ captions = zs.tl.slide_caption(
 )
 ```
 
-## Structured Tile Decisions (`zs.tl.tile_decision`)
-
-Decision models (e.g. `pathjev-p`; discover via `list_models("decision")`) answer categorical choices, binary yes/no questions, and ordinal rubric scores with calibrated probabilities in a single forward pass per tile.
-
-### 1. Single-question shorthand
-
-```python
-# Categorical Choice (when options is provided)
-zs.tl.tile_decision(
-    wsi,
-    model="pathjev-p",
-    question="Which Gleason pattern predominates in this prostate tissue?",
-    options=["benign", "gp3", "gp4", "gp5"],
-    allow_other=True,  # optional catch-all "other" class
-    key_added="gleason",
-)
-zs.pl.tiles(wsi, color="gleason_label")
-
-# Binary YesNo (omit options)
-zs.tl.tile_decision(
-    wsi,
-    model="pathjev-p",
-    question="Is tumor necrosis present in this tile?",
-    key_added="necrosis",
-)
-zs.pl.tiles(wsi, color="necrosis")  # plots P(yes)
-```
-
-`options` also accepts a `{option_id: "clinical description"}` dict for richer prompting.
-
-### 2. Multi-question panels (shared visual prefill)
-
-```python
-from lazyslide_models import Choice, Score, YesNo
-
-zs.tl.tile_decision(
-    wsi,
-    model="pathjev-p",
-    questions={
-        "tissue": Choice(
-            "What tissue type is shown?",
-            ["tumor", "stroma", "normal"],
-            allow_other=True,
-        ),
-        "necrosis": YesNo("Is necrosis present?"),
-        "til_grade": Score(
-            "Rate lymphocytic infiltration.",
-            {0: "none", 1: "mild", 2: "moderate", 3: "dense"},
-        ),
-    },
-    key_added="pathjev_panel",
-    checkpoint="pathjev.ckpt",
-)
-```
-
-### 3. Selective / cascaded inference with `tile_mask`
-
-Run expensive second-stage questions only on tiles that passed an earlier filter (skipped tiles get `NaN`):
-
-```python
-zs.tl.tile_decision(
-    wsi,
-    model="pathjev-p",
-    question="Which Gleason pattern predominates?",
-    options=["gp3", "gp4", "gp5"],
-    tile_mask=wsi["tiles"]["tissue_label"] == "tumor",
-    key_added="gleason",
-)
-```
-
-### Output schema of `tile_decision`
-
-Mutates `wsi` in place and writes to two locations:
-1. **Summary columns on `wsi.shapes[tile_key]`**:
-   - `Choice` `<q>`: `<q>_label` (categorical) and `<q>_prob` (float32 top-label confidence)
-   - `YesNo` `<q>`: `<q>` (float32 $P(\text{yes})$)
-   - `Score` `<q>`: `<q>` (float32 expected score)
-2. **Full probability `AnnData` in `wsi.tables[key_added]`** (or `f"{model}_{tile_key}_decisions"`):
-   - `X`: float32 probabilities with columns `"<q>:<option>"`
-   - `obs`: aligned to `wsi.shapes[tile_key]`
-   - `var`: `question`, `option`, `primitive`
-   - `uns["decisions"]`: full prompt and option provenance
+For structured tile decision models (`zs.tl.tile_decision` with `Choice`, `YesNo`, and `Score`), see [decision-models.md](decision-models.md).
