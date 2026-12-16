@@ -38,7 +38,7 @@ LazySlide is a Python framework for whole slide image (WSI) analysis in digital 
 
 ## Installation
 
-LazySlide supports Python 3.11–3.14 on Linux, macOS and Windows.
+LazySlide supports Python 3.11.5–3.14 on Linux, macOS and Windows.
 
 ```bash
 pip install lazyslide   # or: uv add lazyslide
