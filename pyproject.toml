@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "lazyslide"
 description = "Accessible and interoperable whole slide image analysis"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 license = "MIT"
 authors = [
     {name = "Yimin Zheng", email = "yzheng@cemm.at"},
@@ -231,7 +231,7 @@ model = [
     "fairscale>=0.4.13",
     "sentencepiece>=0.2.1",
     "diffusers>=0.36.0",
-    "accelerate>=1.12.0",
+    "accelerate>=1.15.0",
 ]
 
 
