@@ -76,7 +76,7 @@ models = [
     "einops-exts>=0.0.4",
     "environs>=14.1.1",
     "sacremoses>=0.1.1",
-    "transformers>=4.49.0",
+    "transformers>=5.25.0",
     "open-clip-torch>=2.32.0",
 ]
 docker = [
@@ -159,6 +159,11 @@ lint = "ruff check --fix ."
 [tool.uv]
 default-groups = ["dev", "tests", "docs", "tutorials", "model"]
 cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true }}]
+# numcodecs 0.17 requires Python 3.12. docutils 0.23 needs Sphinx 9.2, which needs Python 3.13.
+constraint-dependencies = [
+    "numcodecs>=0.16.6,<0.17",
+    "transformers>=5.25.0",
+]
 
 [dependency-groups]
 dev = [
@@ -225,7 +230,7 @@ model = [
     "sacremoses>=0.1.1",
     "conch",
     "open-clip-torch>=2.32.0",
-    "transformers>=4.49.0",
+    "transformers>=5.25.0",
     "cellpose>=4.0.0",
     "musk",
     "fairscale>=0.4.13",
