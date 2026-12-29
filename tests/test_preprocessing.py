@@ -453,6 +453,16 @@ class TestPPTileTissues:
         assert key in wsi.shapes
         assert len(wsi[key]) > 0
 
+    def test_no_tissue_key_iter_tiles(self, wsi):
+        """Regression: whole-slide tiles had no tile_id, so reading them failed."""
+        key = "tiles_no_tissue_iter"
+        zs.pp.tile_tissues(wsi, 256, tissue_key=None, key_added=key)
+
+        assert wsi[key]["tile_id"].tolist() == list(range(len(wsi[key])))
+        tile = next(wsi.iter.tile_images(key))
+        assert tile.id == 0
+        assert tile.image.shape == (256, 256, 3)
+
     def test_invalid_tissue_key(self, wsi):
         """Test behavior with an invalid tissue_key."""
         key = "tiles_invalid_tissue"

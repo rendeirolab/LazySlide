@@ -139,6 +139,7 @@ def tile_tissues(
             stride_h=tile_spec.base_stride_height,
             edge=edge,
         )
+        tiles.insert(0, "tile_id", np.arange(len(tiles)))
         _add_tiles(wsi, tiles, tile_spec, key_added=key_added)
         if return_tiles:
             return tiles, tile_spec
