@@ -122,18 +122,15 @@ def tile_shaper(
     geometries = [box(*b) for b in tile_table.bounds.itertuples(index=False)]
 
     # Create GeoDataFrame with tile geometries and groupby column
-    tiles_gdf = gpd.GeoDataFrame(
-        {
-            groupby: tile_table[groupby],
-            "tissue_id": tile_table["tissue_id"],
-            "geometry": geometries,
-        }
-    )
+    tiles_gdf = gpd.GeoDataFrame({groupby: tile_table[groupby], "geometry": geometries})
+    by = [groupby]
+    # Tiles of the whole slide do not belong to a tissue
+    if "tissue_id" in tile_table.columns:
+        tiles_gdf["tissue_id"] = tile_table["tissue_id"]
+        by.append("tissue_id")
 
     # Group by tissue_id and groupby column, then dissolve to merge adjacent tiles
-    domain_shapes = tiles_gdf.dissolve(
-        by=[groupby, "tissue_id"], as_index=False
-    ).explode(ignore_index=True)
+    domain_shapes = tiles_gdf.dissolve(by=by, as_index=False).explode(ignore_index=True)
 
     # Keep only the groupby column and geometry
     domain_shapes = domain_shapes[[groupby, "geometry"]]

@@ -29,3 +29,18 @@ def test_tile_shaper_merges_adjacent_tiles(wsi_no_spec):
         ("b", 100.0),
         ("b", 100.0),
     ]
+
+
+def test_tile_shaper_whole_slide_tiles(wsi_no_spec):
+    """Regression: tiles made without a tissue have no tissue_id column."""
+    zs.pp.tile_tissues(wsi_no_spec, 256, tissue_key=None, key_added="slide_tiles")
+    tiles = wsi_no_spec["slide_tiles"]
+    assert "tissue_id" not in tiles.columns
+    tiles["domain"] = "a"
+
+    zs.tl.tile_shaper(wsi_no_spec, tile_key="slide_tiles", key_added="slide_domains")
+
+    # The tiles form one grid, so they merge into a single shape
+    shapes = wsi_no_spec["slide_domains"]
+    assert shapes["domain"].tolist() == ["a"]
+    assert shapes.area.sum() == tiles.area.sum()
