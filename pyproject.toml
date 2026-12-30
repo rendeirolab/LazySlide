@@ -163,6 +163,7 @@ cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true 
 constraint-dependencies = [
     "numcodecs>=0.16.6,<0.17",
     "transformers>=5.25.0",
+    "pyarrow>=26.0.1",
 ]
 
 [dependency-groups]
