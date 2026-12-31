@@ -97,7 +97,12 @@ class RNALinker:
         # Get the top n_features and low n_features
         if n_features == "all":
             features = self.agg_features.X
-            weights = group_df["scores"]
+            # The ranking is sorted by score, put it back in the order of the features
+            weights = (
+                group_df.set_index("names")["scores"]
+                .loc[self.agg_features.var_names]
+                .to_numpy()
+            )
         else:
             top = group_df.head(n_features)
             low = group_df.tail(n_features)
